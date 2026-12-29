@@ -814,16 +814,22 @@ function syncIbkrFlex_(ibkrToken, ibkrQueryIdsRaw) {
   let totalStockUsd = 0;
   let totalBondUsd = 0;
   let totalCashUsd = 0;
+  let totalInterestAccrualsUsd = 0;
+  let totalDividendAccrualsUsd = 0;
+  let totalOtherUsd = 0;
   let eqStockFallbackUsd = 0;
   const accountsSeen = {};
   let asOfDate = "";
+
+  const round2 = function (n) { return Math.round((Number(n) || 0) * 100) / 100; };
+  const normDate = function (d) { return String(d || "").replace(/[^0-9]/g, ""); };
 
   queryIds.forEach(function (qId) {
     const sendUrl = "https://ndcdyn.interactivebrokers.com/AccountManagement/FlexWebService/SendRequest?t=" +
       encodeURIComponent(ibkrToken) + "&q=" + encodeURIComponent(qId) + "&v=3";
     const sendRes = UrlFetchApp.fetch(sendUrl, {
       muteHttpExceptions: true,
-      headers: { "User-Agent": "WealthFlow-AppsScript/2.0" }
+      headers: { "User-Agent": "WealthFlow-AppsScript/2.1" }
     });
     const sendXml = XmlService.parse(sendRes.getContentText());
     const root = sendXml.getRootElement();
@@ -844,7 +850,7 @@ function syncIbkrFlex_(ibkrToken, ibkrQueryIdsRaw) {
       const getUrl = baseUrl + "?t=" + encodeURIComponent(ibkrToken) + "&q=" + encodeURIComponent(refCode) + "&v=3";
       const getRes = UrlFetchApp.fetch(getUrl, {
         muteHttpExceptions: true,
-        headers: { "User-Agent": "WealthFlow-AppsScript/2.0" }
+        headers: { "User-Agent": "WealthFlow-AppsScript/2.1" }
       });
       stmtText = getRes.getContentText();
       if (stmtText.indexOf("Statement generation in progress") === -1) break;
@@ -856,52 +862,101 @@ function syncIbkrFlex_(ibkrToken, ibkrQueryIdsRaw) {
       const acctId = stmt.getAttribute("accountId") ? stmt.getAttribute("accountId").getValue() : qId;
       accountsSeen[acctId] = true;
       const stmtToDate = stmt.getAttribute("toDate") ? stmt.getAttribute("toDate").getValue() : "";
-      if (stmtToDate && (!asOfDate || stmtToDate > asOfDate)) asOfDate = stmtToDate;
+      if (normDate(stmtToDate) && (!normDate(asOfDate) || normDate(stmtToDate) > normDate(asOfDate))) {
+        asOfDate = stmtToDate;
+      }
+
+      const stmtSections = stmt.getChildren().map(function (el) { return el.getName(); });
+      let acctCurrency = "USD";
+      const acctInfoEl = stmt.getChild("AccountInformation");
+      if (acctInfoEl && acctInfoEl.getAttribute("currency")) {
+        acctCurrency = acctInfoEl.getAttribute("currency").getValue() || "USD";
+      }
 
       let acctNav = 0;
       let acctCash = 0;
       let acctStock = 0;
       let acctBond = 0;
+      let acctInterestAccruals = 0;
+      let acctDividendAccruals = 0;
+      let acctOther = 0;
+      let acctTotalLong = 0;
+      let acctTotalShort = 0;
       let acctReportDate = stmtToDate;
+      let navSource = "Positions+Cash";
+      let missingTotalAttr = false;
 
-      // NAV summary: explicitly sort by reportDate ascending and prefer BASE_SUMMARY on max date
+      // 1. Net Asset Value (NAV) in Base -> XML <EquitySummaryInBase><EquitySummaryByReportDateInBase .../></EquitySummaryInBase>
       const eqParent = stmt.getChild("EquitySummaryInBase");
       if (eqParent) {
         const eqRows = eqParent.getChildren("EquitySummaryByReportDateInBase");
         if (eqRows.length) {
           const parsedEq = eqRows.map(function (r) {
             const ga = function (k) { return r.getAttribute(k) ? r.getAttribute(k).getValue() : ""; };
+            const num = function (k) { const v = ga(k); return v === "" ? 0 : (Number(v) || 0); };
+            const hasTotal = ga("total") !== "";
+            const totalLong = num("totalLong");
+            const totalShort = num("totalShort");
+            const total = hasTotal ? num("total") : (totalLong + totalShort);
+            const otherSum = num("options") + num("funds") + num("commodities") + num("cfd") +
+              num("futures") + num("forex") + num("slbCashCollateral") + num("softDollars") +
+              num("crypto") + num("tBills") + num("warrants");
             return {
               reportDate: ga("reportDate"),
+              reportDateNorm: normDate(ga("reportDate")),
               currency: ga("currency"),
-              total: Number(ga("total")) || 0,
-              cash: Number(ga("cash")) || 0,
-              stock: Number(ga("stock")) || 0,
-              bond: Number(ga("bond")) || 0
+              hasTotal: hasTotal,
+              total: total,
+              totalLong: totalLong,
+              totalShort: totalShort,
+              cash: num("cash"),
+              stock: num("stock"),
+              bond: num("bond"),
+              interestAccruals: num("interestAccruals"),
+              dividendAccruals: num("dividendAccruals"),
+              other: otherSum
             };
           });
           parsedEq.sort(function (a, b) {
-            if (a.reportDate !== b.reportDate) return a.reportDate < b.reportDate ? -1 : 1;
+            if (a.reportDateNorm !== b.reportDateNorm) return a.reportDateNorm < b.reportDateNorm ? -1 : 1;
             if (a.currency === "BASE_SUMMARY" && b.currency !== "BASE_SUMMARY") return 1;
             if (b.currency === "BASE_SUMMARY" && a.currency !== "BASE_SUMMARY") return -1;
+            if (a.total !== 0 && b.total === 0) return 1;
+            if (b.total !== 0 && a.total === 0) return -1;
             return 0;
           });
           const latest = parsedEq[parsedEq.length - 1];
-          acctNav = latest.total;
+          if (latest.currency && latest.currency !== "BASE_SUMMARY") {
+            acctCurrency = latest.currency;
+          }
           acctCash = latest.cash;
           acctStock = latest.stock;
           acctBond = latest.bond;
+          acctInterestAccruals = latest.interestAccruals;
+          acctDividendAccruals = latest.dividendAccruals;
+          acctOther = latest.other;
+          acctTotalLong = latest.totalLong;
+          acctTotalShort = latest.totalShort;
+          if (latest.total !== 0) {
+            acctNav = latest.total;
+            navSource = "NAV in Base";
+          } else {
+            missingTotalAttr = !latest.hasTotal;
+          }
           if (latest.reportDate) {
             acctReportDate = latest.reportDate;
-            if (!asOfDate || latest.reportDate > asOfDate) asOfDate = latest.reportDate;
+            if (!normDate(asOfDate) || latest.reportDateNorm > normDate(asOfDate)) asOfDate = latest.reportDate;
           }
         }
       }
 
-      // Open Positions (use SUMMARY rows when present to avoid LOT double-counting)
+      // 2. Open Positions (use SUMMARY rows when present to avoid LOT double-counting; apply fxRateToBase)
       const posParent = stmt.getChild("OpenPositions");
       let posBondSum = 0;
       let posStockSum = 0;
+      let posOtherSum = 0;
+      let posAccruedSum = 0;
+      let posCount = 0;
       if (posParent) {
         const rawPos = posParent.getChildren("OpenPosition");
         const hasSummary = rawPos.some(function (p) {
@@ -912,15 +967,23 @@ function syncIbkrFlex_(ibkrToken, ibkrQueryIdsRaw) {
           const lod = getAttr("levelOfDetail");
           if (hasSummary && lod && lod !== "SUMMARY") return;
           const cat = getAttr("assetCategory");
-          const mv = Number(getAttr("positionValue")) || 0;
-          const cost = Number(getAttr("costBasisMoney")) || 0;
-          const pnl = Number(getAttr("fifoPnlUnrealized"));
+          const fxRaw = Number(getAttr("fxRateToBase"));
+          const fx = (!isNaN(fxRaw) && fxRaw > 0) ? fxRaw : 1;
+          const mv = (Number(getAttr("positionValue")) || 0) * fx;
+          const cost = (Number(getAttr("costBasisMoney")) || 0) * fx;
+          const pnlRaw = Number(getAttr("fifoPnlUnrealized"));
+          const pnl = isNaN(pnlRaw) ? (mv - cost) : (pnlRaw * fx);
+          const accr = (Number(getAttr("accruedInterest")) || 0) * fx;
+          posCount += 1;
+          posAccruedSum += accr;
           if (cat === "BOND") {
             totalBondUsd += mv;
             posBondSum += mv;
           } else if (cat === "STK" || cat === "ETF") {
             totalStockUsd += mv;
             posStockSum += mv;
+          } else {
+            posOtherSum += mv;
           }
           allPositions.push({
             accountId: acctId,
@@ -931,17 +994,19 @@ function syncIbkrFlex_(ibkrToken, ibkrQueryIdsRaw) {
             isin: getAttr("isin"),
             expiry: getAttr("expiry") || getAttr("maturity") || "",
             currency: getAttr("currency") || "USD",
+            fxRateToBase: fx,
             quantity: Number(getAttr("position")) || 0,
             markPrice: Number(getAttr("markPrice")) || 0,
             costBasisPrice: Number(getAttr("costBasisPrice")) || 0,
-            marketValueUsd: mv,
-            costBasisUsd: cost,
-            unrealizedPnlUsd: isNaN(pnl) ? (mv - cost) : pnl
+            marketValueUsd: round2(mv),
+            costBasisUsd: round2(cost),
+            unrealizedPnlUsd: round2(pnl),
+            accruedInterestUsd: round2(accr)
           });
         });
       }
 
-      // Per-account fallback Cash from CashReport
+      // 3. Per-account fallback Cash from CashReport
       if (acctCash === 0) {
         const cashParent = stmt.getChild("CashReport");
         if (cashParent) {
@@ -954,25 +1019,50 @@ function syncIbkrFlex_(ibkrToken, ibkrQueryIdsRaw) {
         }
       }
 
-      // Per-account fallback NAV from ChangeInNAV
+      // 4. Per-account fallback NAV from ChangeInNAV
       if (acctNav === 0) {
         const navEl = stmt.getChild("ChangeInNAV");
         if (navEl && navEl.getAttribute("endingValue")) {
-          acctNav = Number(navEl.getAttribute("endingValue").getValue()) || 0;
+          const endVal = Number(navEl.getAttribute("endingValue").getValue()) || 0;
+          if (endVal !== 0) {
+            acctNav = endVal;
+            navSource = "ChangeInNAV";
+          }
         }
       }
 
-      const effAcctNav = acctNav > 0 ? acctNav : (posBondSum + posStockSum + acctCash);
+      const finalBond = acctBond !== 0 ? acctBond : posBondSum;
+      const finalStock = acctStock !== 0 ? acctStock : posStockSum;
+      const finalInterest = acctInterestAccruals !== 0 ? acctInterestAccruals : posAccruedSum;
+      const finalOther = acctOther !== 0 ? acctOther : posOtherSum;
+      const sumComponents = acctCash + finalBond + finalStock + finalInterest + acctDividendAccruals + finalOther;
+      const effAcctNav = acctNav !== 0 ? acctNav : sumComponents;
+
       totalNavUsd += effAcctNav;
       totalCashUsd += acctCash;
+      totalInterestAccrualsUsd += finalInterest;
+      totalDividendAccrualsUsd += acctDividendAccruals;
+      totalOtherUsd += finalOther;
       eqStockFallbackUsd += acctStock;
+
       accountNavs.push({
         accountId: acctId,
         reportDate: acctReportDate,
-        navUsd: Math.round(effAcctNav * 100) / 100,
-        cashUsd: Math.round(acctCash * 100) / 100,
-        stockUsd: Math.round((posStockSum || acctStock) * 100) / 100,
-        bondUsd: Math.round((posBondSum || acctBond) * 100) / 100
+        currency: acctCurrency,
+        navSource: navSource,
+        navUsd: round2(effAcctNav),
+        cashUsd: round2(acctCash),
+        bondUsd: round2(finalBond),
+        stockUsd: round2(finalStock),
+        interestAccrualsUsd: round2(finalInterest),
+        dividendAccrualsUsd: round2(acctDividendAccruals),
+        otherUsd: round2(finalOther),
+        totalLongUsd: round2(acctTotalLong),
+        totalShortUsd: round2(acctTotalShort),
+        unexplainedDiffUsd: round2(effAcctNav - sumComponents),
+        positionsCount: posCount,
+        xmlSections: stmtSections,
+        missingTotalAttr: missingTotalAttr
       });
     });
   });
@@ -980,18 +1070,23 @@ function syncIbkrFlex_(ibkrToken, ibkrQueryIdsRaw) {
   if (totalStockUsd === 0 && eqStockFallbackUsd > 0) {
     totalStockUsd = eqStockFallbackUsd;
   }
-  const effectiveNavUsd = totalNavUsd > 0 ? totalNavUsd : (totalBondUsd + totalStockUsd + totalCashUsd);
+  const effectiveNavUsd = totalNavUsd !== 0
+    ? totalNavUsd
+    : (totalBondUsd + totalStockUsd + totalCashUsd + totalInterestAccrualsUsd + totalDividendAccrualsUsd + totalOtherUsd);
 
   return {
     ok: true,
     asOfDate: asOfDate || new Date().toISOString().slice(0, 10),
     accounts: Object.keys(accountsSeen),
     accountNavs: accountNavs,
-    totalNavUsd: Math.round(effectiveNavUsd * 100) / 100,
-    reportedNavUsd: Math.round(totalNavUsd * 100) / 100,
-    totalBondUsd: Math.round(totalBondUsd * 100) / 100,
-    totalStockUsd: Math.round(totalStockUsd * 100) / 100,
-    totalCashUsd: Math.round(totalCashUsd * 100) / 100,
+    totalNavUsd: round2(effectiveNavUsd),
+    reportedNavUsd: round2(totalNavUsd),
+    totalBondUsd: round2(totalBondUsd),
+    totalStockUsd: round2(totalStockUsd),
+    totalCashUsd: round2(totalCashUsd),
+    totalInterestAccrualsUsd: round2(totalInterestAccrualsUsd),
+    totalDividendAccrualsUsd: round2(totalDividendAccrualsUsd),
+    totalOtherUsd: round2(totalOtherUsd),
     positions: allPositions
   };
 }

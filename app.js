@@ -620,19 +620,58 @@
         }
       });
 
+      // Normalize per-account NAV breakdown (auto-convert non-USD account base currencies to USD safely)
+      const rawAccountNavs = Array.isArray(res.accountNavs) ? res.accountNavs : [];
+      const normalizedAccountNavs = rawAccountNavs.map((a) => {
+        const curr = (a.currency && a.currency !== "BASE_SUMMARY") ? String(a.currency).toUpperCase() : "USD";
+        const toUsdVal = (v) => Math.round(convertCurrency(Number(v) || 0, curr, "USD") * 100) / 100;
+        return {
+          accountId: a.accountId || "",
+          reportDate: a.reportDate || res.asOfDate || "",
+          currency: curr,
+          navSource: a.navSource || "NAV in Base",
+          origNav: Number(a.navUsd) || 0,
+          navUsd: toUsdVal(a.navUsd),
+          cashUsd: toUsdVal(a.cashUsd),
+          bondUsd: toUsdVal(a.bondUsd),
+          stockUsd: toUsdVal(a.stockUsd),
+          interestAccrualsUsd: toUsdVal(a.interestAccrualsUsd),
+          dividendAccrualsUsd: toUsdVal(a.dividendAccrualsUsd),
+          otherUsd: toUsdVal(a.otherUsd),
+          totalLongUsd: toUsdVal(a.totalLongUsd),
+          totalShortUsd: toUsdVal(a.totalShortUsd),
+          unexplainedDiffUsd: toUsdVal(a.unexplainedDiffUsd),
+          positionsCount: Number(a.positionsCount) || 0,
+          xmlSections: Array.isArray(a.xmlSections) ? a.xmlSections : [],
+          missingTotalAttr: Boolean(a.missingTotalAttr)
+        };
+      });
+
+      const hasPerAcct = normalizedAccountNavs.length > 0;
+      const sumAcct = (k) => Math.round(normalizedAccountNavs.reduce((s, a) => s + (Number(a[k]) || 0), 0) * 100) / 100;
+
+      const totalCashUsd = hasPerAcct ? sumAcct("cashUsd") : (Number(res.totalCashUsd) || 0);
+      const totalStockUsd = hasPerAcct ? sumAcct("stockUsd") : (Number(res.totalStockUsd) || 0);
+      const totalBondNavUsd = hasPerAcct ? sumAcct("bondUsd") : (Number(res.totalBondUsd) || 0);
+      const totalInterestUsd = hasPerAcct ? sumAcct("interestAccrualsUsd") : (Number(res.totalInterestAccrualsUsd) || 0);
+      const totalDividendUsd = hasPerAcct ? sumAcct("dividendAccrualsUsd") : (Number(res.totalDividendAccrualsUsd) || 0);
+      const totalOtherUsd = hasPerAcct ? sumAcct("otherUsd") : (Number(res.totalOtherUsd) || 0);
+
       // Asset: update Stock USD directly from IBKR
-      if (res.totalStockUsd > 0) {
+      if (totalStockUsd > 0) {
         const stk = state.asset.holdings.find((h) => h.id === "stock_usd");
         if (stk) {
-          stk.amount = Math.round(res.totalStockUsd * 100) / 100;
+          stk.amount = Math.round(totalStockUsd * 100) / 100;
           stk.note = `IBKR 接口直连 · 截至 ${res.asOfDate || ""}`;
         }
       }
 
       // Flow: update target month(s) IBKR balance directly from live IBKR Total NAV
-      const effectiveNavUsd = Number(res.totalNavUsd) > 0
-        ? Number(res.totalNavUsd)
-        : ((Number(res.totalBondUsd) || 0) + (Number(res.totalStockUsd) || 0) + (Number(res.totalCashUsd) || 0));
+      const effectiveNavUsd = hasPerAcct && sumAcct("navUsd") > 0
+        ? sumAcct("navUsd")
+        : (Number(res.totalNavUsd) > 0
+          ? Number(res.totalNavUsd)
+          : (totalBondNavUsd + totalStockUsd + totalCashUsd + totalInterestUsd + totalDividendUsd + totalOtherUsd));
 
       const appliedTargets = [];
       if (effectiveNavUsd > 0) {
@@ -672,9 +711,14 @@
         asOfDate: res.asOfDate || new Date().toISOString().slice(0, 10),
         syncedAt: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
         accounts: res.accounts || [],
-        accountNavs: res.accountNavs || [],
+        accountNavs: normalizedAccountNavs,
         matchedCount: matchedBonds,
-        totalBondUsd: res.totalBondUsd || 0,
+        totalBondUsd: Math.round((res.totalBondUsd || totalBondNavUsd) * 100) / 100,
+        totalStockUsd: Math.round(totalStockUsd * 100) / 100,
+        totalCashUsd: Math.round(totalCashUsd * 100) / 100,
+        totalInterestAccrualsUsd: Math.round(totalInterestUsd * 100) / 100,
+        totalDividendAccrualsUsd: Math.round(totalDividendUsd * 100) / 100,
+        totalOtherUsd: Math.round(totalOtherUsd * 100) / 100,
         totalBondPnlUsd: Math.round(totalBondPnlUsd * 100) / 100,
         totalNavUsd: Math.round(effectiveNavUsd * 100) / 100,
         flowTargets: Array.from(mergedTargetsMap.values()),
@@ -1059,6 +1103,7 @@
                               <span class="sync-glyph">↻</span>
                               <span>${ibkrSyncInFlight ? "拉取中" : "实时净值"}</span>
                             </button>
+                            ${ibkrRep ? `<button type="button" class="inline-detail-btn" data-open-ibkr-breakdown title="查看 IBKR 净值构成明细">明细</button>` : ""}
                           ` : ""}
                           ${formula && !(isIbkrRow && ibkrLiveCaption) ? `<span class="tag tag-formula">=${escapeHtml(formula)}</span>` : ""}
                         </div>
@@ -1280,6 +1325,12 @@
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
         syncIbkrLive({ silent: false, writeBackToSheet: true, targetYear: ui.flowYear, targetMonthIdx: ui.flowMonthIdx });
+      });
+    });
+    container.querySelectorAll("[data-open-ibkr-breakdown]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openIbkrBreakdownModal();
       });
     });
     const addCardBtn = document.getElementById("addCardAcctBtn");
@@ -3126,6 +3177,167 @@
   }
 
   // =========================================================================
+  // IBKR NAV COMPONENT BREAKDOWN MODAL
+  // =========================================================================
+  function openIbkrBreakdownModal() {
+    const rep = state.ibkrLastReport;
+    if (!rep) {
+      showToast("尚无 IBKR 同步记录，请先同步一次", "");
+      return;
+    }
+    const navUsd = Number(rep.totalNavUsd) || 0;
+    const accts = Array.isArray(rep.accountNavs) ? rep.accountNavs : [];
+    const hasDetailed = accts.length > 0;
+    const bondUsd = Number(rep.totalBondUsd) || 0;
+    const stockUsd = Number(rep.totalStockUsd) || 0;
+    const cashUsd = Number(rep.totalCashUsd) || 0;
+    const interestUsd = Number(rep.totalInterestAccrualsUsd) || 0;
+    const divUsd = Number(rep.totalDividendAccrualsUsd) || 0;
+    const otherUsd = Number(rep.totalOtherUsd) || 0;
+    const sumComp = bondUsd + stockUsd + cashUsd + interestUsd + divUsd + otherUsd;
+    const residualUsd = Math.round((navUsd - sumComp) * 100) / 100;
+    const hasMissingTotal = accts.some((a) => a.missingTotalAttr);
+    const hasFallback = accts.some((a) => a.navSource !== "NAV in Base");
+
+    openModal({
+      title: "IBKR 净值构成明细",
+      wide: true,
+      bodyHtml: `
+        <div class="ibkr-bd-hero num">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <span style="font-size:11.5px;color:rgba(255,255,255,0.72);font-weight:600;">IBKR 官方日终总净值 (NAV)</span>
+            <span style="font-size:11px;color:rgba(255,255,255,0.72);">截至 ${escapeHtml(rep.asOfDate || "—")} · 同步于 ${escapeHtml(rep.syncedAt || "—")}</span>
+          </div>
+          <div class="ibkr-bd-total-grid">
+            <div class="ibkr-bd-stat">
+              <div class="ibkr-bd-stat-lbl">USD 美元</div>
+              <div class="ibkr-bd-stat-val">$${fmtPlain(navUsd, 2)}</div>
+            </div>
+            <div class="ibkr-bd-stat">
+              <div class="ibkr-bd-stat-lbl">HKD 港币</div>
+              <div class="ibkr-bd-stat-val">HK$${fmtPlain(toHkd(navUsd, "USD"), 0)}</div>
+            </div>
+            <div class="ibkr-bd-stat">
+              <div class="ibkr-bd-stat-lbl">EUR 欧元</div>
+              <div class="ibkr-bd-stat-val">€${fmtPlain(convertCurrency(navUsd, "USD", "EUR"), 0)}</div>
+            </div>
+          </div>
+        </div>
+
+        ${!hasDetailed ? `
+          <div class="ibkr-bd-alert">
+            <strong>需要更新 Google Apps Script 部署：</strong>当前云端脚本尚未返回分账户构成明细（<code>accountNavs</code> 为空）。请将最新 <code>apps-script-cloud-sync.gs</code> 覆盖到 Apps Script 并点「部署 → 管理部署 → 新版本」，再点击下方「重新拉取 IBKR」即可显示每个账户的现金、债券、股票、应计利息等逐项拆解。
+          </div>
+        ` : ""}
+
+        ${hasMissingTotal ? `
+          <div class="ibkr-bd-alert">
+            <strong>Flex 模板缺选 Total 字段：</strong>检测到 XML 中已包含 <code>Net Asset Value (NAV) in Base</code>，但未勾选 <code>Total</code>（或 <code>Cash / Bond / Stock / Interest Accruals</code>）子字段，建议在 IBKR Flex 模板中编辑该模块并勾选 <strong>Select All</strong>。
+          </div>
+        ` : hasFallback ? `
+          <div class="ibkr-bd-alert">
+            <strong>部分账户使用回退估算：</strong>若与 IBKR 客户端不符，请确认 Flex Query 中的 <code>Net Asset Value (NAV) in Base</code> 已勾选 <strong>Select All</strong> 且同时包含所有账户（${escapeHtml((rep.accounts || []).join("、"))}）。
+          </div>
+        ` : ""}
+
+        <div style="font-size:12px;font-weight:700;color:var(--ink-secondary);margin-bottom:7px;">总体构成汇总（USD · ${rep.accounts ? rep.accounts.length : 0} 个账户）</div>
+        <div class="ibkr-bd-comp-grid num">
+          <div class="ibkr-bd-comp">
+            <div class="ibkr-bd-comp-lbl">债券市值 (${rep.matchedCount || 0}支)</div>
+            <div class="ibkr-bd-comp-val">$${fmtPlain(bondUsd, 2)}</div>
+          </div>
+          <div class="ibkr-bd-comp">
+            <div class="ibkr-bd-comp-lbl">股票 / ETF</div>
+            <div class="ibkr-bd-comp-val">$${fmtPlain(stockUsd, 2)}</div>
+          </div>
+          <div class="ibkr-bd-comp">
+            <div class="ibkr-bd-comp-lbl">现金结余</div>
+            <div class="ibkr-bd-comp-val" style="color:${cashUsd < 0 ? "var(--rose)" : "var(--ink)"};">$${fmtPlain(cashUsd, 2)}</div>
+          </div>
+          <div class="ibkr-bd-comp">
+            <div class="ibkr-bd-comp-lbl">应计利息</div>
+            <div class="ibkr-bd-comp-val">$${fmtPlain(interestUsd, 2)}</div>
+          </div>
+          <div class="ibkr-bd-comp">
+            <div class="ibkr-bd-comp-lbl">股息 / 其他资产</div>
+            <div class="ibkr-bd-comp-val">$${fmtPlain(divUsd + otherUsd, 2)}</div>
+          </div>
+          <div class="ibkr-bd-comp">
+            <div class="ibkr-bd-comp-lbl">${Math.abs(residualUsd) > 1 ? "未拆解差额" : "核对状态"}</div>
+            <div class="ibkr-bd-comp-val" style="color:${Math.abs(residualUsd) > 1 ? "var(--gold)" : "var(--emerald)"};">
+              ${Math.abs(residualUsd) > 1 ? `${residualUsd > 0 ? "+" : ""}$${fmtPlain(residualUsd, 2)}` : "✓ 勾稽一致"}
+            </div>
+          </div>
+        </div>
+
+        ${hasDetailed ? `
+          <div style="font-size:12px;font-weight:700;color:var(--ink-secondary);margin-bottom:7px;">分账户明细（可直接与 IBKR 客户端逐账户核对）</div>
+          ${accts.map((a) => `
+            <div class="ibkr-acct-card num">
+              <div class="ibkr-acct-head">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <strong style="font-size:13.5px;color:var(--ink);">${escapeHtml(a.accountId)}</strong>
+                  <span class="tag tag-individual">${escapeHtml(a.navSource)}</span>
+                  <span class="tag tag-rating">${escapeHtml(a.currency)}${a.reportDate ? ` · ${escapeHtml(formatIbkrDateShort(a.reportDate))}` : ""}</span>
+                </div>
+                <strong style="font-size:14.5px;color:var(--ink);">$${fmtPlain(a.navUsd, 2)}</strong>
+              </div>
+              <div class="ibkr-acct-grid">
+                <div class="ibkr-acct-cell">
+                  <div class="ibkr-bd-comp-lbl">债券</div>
+                  <div style="font-size:12px;font-weight:700;">$${fmtPlain(a.bondUsd, 2)}</div>
+                </div>
+                <div class="ibkr-acct-cell">
+                  <div class="ibkr-bd-comp-lbl">股票</div>
+                  <div style="font-size:12px;font-weight:700;">$${fmtPlain(a.stockUsd, 2)}</div>
+                </div>
+                <div class="ibkr-acct-cell">
+                  <div class="ibkr-bd-comp-lbl">现金</div>
+                  <div style="font-size:12px;font-weight:700;color:${a.cashUsd < 0 ? "var(--rose)" : "var(--ink)"};">$${fmtPlain(a.cashUsd, 2)}</div>
+                </div>
+                <div class="ibkr-acct-cell">
+                  <div class="ibkr-bd-comp-lbl">应计利息</div>
+                  <div style="font-size:12px;font-weight:700;">$${fmtPlain(a.interestAccrualsUsd, 2)}</div>
+                </div>
+                <div class="ibkr-acct-cell">
+                  <div class="ibkr-bd-comp-lbl">股息/其他</div>
+                  <div style="font-size:12px;font-weight:700;">$${fmtPlain((Number(a.dividendAccrualsUsd) || 0) + (Number(a.otherUsd) || 0), 2)}</div>
+                </div>
+                <div class="ibkr-acct-cell">
+                  <div class="ibkr-bd-comp-lbl">${a.totalShortUsd < 0 ? "负债/空头" : "差额核对"}</div>
+                  <div style="font-size:12px;font-weight:700;color:${a.totalShortUsd < 0 ? "var(--rose)" : (Math.abs(a.unexplainedDiffUsd) > 1 ? "var(--gold)" : "var(--emerald)")};">
+                    ${a.totalShortUsd < 0 ? `$${fmtPlain(a.totalShortUsd, 2)}` : (Math.abs(a.unexplainedDiffUsd) > 1 ? `$${fmtPlain(a.unexplainedDiffUsd, 2)}` : "✓ 一致")}
+                  </div>
+                </div>
+              </div>
+              ${a.currency !== "USD" ? `<div style="margin-top:6px;font-size:11px;color:var(--ink-muted);">原账户基础币种 ${escapeHtml(a.currency)} ${fmtPlain(a.origNav, 2)}，已按当前汇率折算为 USD。</div>` : ""}
+              ${Array.isArray(a.xmlSections) && a.xmlSections.length ? `<div style="margin-top:5px;font-size:10.5px;color:var(--ink-faint);">XML 模块：${escapeHtml(a.xmlSections.join(" · "))}</div>` : ""}
+            </div>
+          `).join("")}
+        ` : ""}
+
+        <div class="form-hint" style="margin-top:6px;">
+          提示：IBKR Flex 接口返回上一交易日收盘日终估值（T-1），与客户端盘中实时净值可能存在日内债价、汇率与当日新增应计利息点差。
+        </div>
+      `,
+      footerHtml: `
+        <button class="btn btn-ghost" id="ibkrBdCloseBtn">关闭</button>
+        <button class="btn btn-primary" id="ibkrBdRefreshBtn" ${ibkrSyncInFlight ? "disabled" : ""}>${ibkrSyncInFlight ? "拉取中..." : "↻ 立即重新拉取 IBKR"}</button>
+      `,
+      onMount: () => {
+        document.getElementById("ibkrBdCloseBtn").addEventListener("click", closeModal);
+        document.getElementById("ibkrBdRefreshBtn").addEventListener("click", async () => {
+          const btn = document.getElementById("ibkrBdRefreshBtn");
+          btn.disabled = true;
+          btn.textContent = "拉取中...";
+          await syncIbkrLive({ silent: false, writeBackToSheet: true, targetYear: ui.flowYear, targetMonthIdx: ui.flowMonthIdx });
+          openIbkrBreakdownModal();
+        });
+      }
+    });
+  }
+
+  // =========================================================================
   // CLOUD STORAGE & LIVE FX MODAL
   // =========================================================================
   function updateCloudStatusPill(info = CloudEngine.getStatus()) {
@@ -3305,18 +3517,21 @@
                   <input type="text" class="form-input num" id="cfgIbkrQueryIds" value="${escapeHtml(cfg.ibkrQueryIds || "")}" placeholder="例如: 1029384,1029385" />
                 </div>
               </div>
-              <button class="btn btn-sm btn-primary" id="syncIbkrNowBtn" type="button">一键拉取 IBKR 持仓并更新市值</button>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                <button class="btn btn-sm btn-primary" id="syncIbkrNowBtn" type="button">一键拉取 IBKR 持仓并更新市值</button>
+                ${state.ibkrLastReport ? `<button class="btn btn-sm btn-ghost" id="cloudOpenIbkrBdBtn" type="button">查看净值构成明细</button>` : ""}
+              </div>
               ${state.ibkrLastReport ? `
                 <div style="margin-top:10px;padding:8px 10px;border-radius:8px;background:#fff;border:1px solid var(--border);font-size:11.5px;">
                   <div style="font-weight:700;color:var(--ink);margin-bottom:4px;">
                     最近同步：${escapeHtml(state.ibkrLastReport.asOfDate)} · 账户 [${escapeHtml((state.ibkrLastReport.accounts || []).join(", "))}] · 匹配债券 ${state.ibkrLastReport.matchedCount} / ${state.bonds.length} 支
                   </div>
                   <div class="num" style="color:var(--ink-secondary);">
-                    IBKR 债券市值 $${fmtPlain(state.ibkrLastReport.totalBondUsd, 2)} · IBKR 债券总盈亏 $${fmtPlain(state.ibkrLastReport.totalBondPnlUsd, 2)} · 总净值 $${fmtPlain(state.ibkrLastReport.totalNavUsd, 2)}
+                    总净值 $${fmtPlain(state.ibkrLastReport.totalNavUsd, 2)} · 债券 $${fmtPlain(state.ibkrLastReport.totalBondUsd, 2)} · 股票 $${fmtPlain(state.ibkrLastReport.totalStockUsd || 0, 2)} · 现金 $${fmtPlain(state.ibkrLastReport.totalCashUsd || 0, 2)} · 应计利息 $${fmtPlain(state.ibkrLastReport.totalInterestAccrualsUsd || 0, 2)}
                   </div>
                   ${Array.isArray(state.ibkrLastReport.accountNavs) && state.ibkrLastReport.accountNavs.length ? `
                     <div class="num" style="margin-top:3px;color:var(--ink-muted);">
-                      分账户净值：${state.ibkrLastReport.accountNavs.map((a) => `${escapeHtml(a.accountId)} $${fmtPlain(a.navUsd, 0)}`).join(" · ")}
+                      分账户：${state.ibkrLastReport.accountNavs.map((a) => `${escapeHtml(a.accountId)} $${fmtPlain(a.navUsd, 0)} (${escapeHtml(a.navSource)})`).join(" · ")}
                     </div>
                   ` : ""}
                   ${state.ibkrLastReport.unmatched && state.ibkrLastReport.unmatched.length ? `
@@ -3498,6 +3713,10 @@
               await syncIbkrLive({ silent: false, writeBackToSheet: true });
               renderCloudModalContent();
             });
+          }
+          const openBdBtn = document.getElementById("cloudOpenIbkrBdBtn");
+          if (openBdBtn) {
+            openBdBtn.addEventListener("click", openIbkrBreakdownModal);
           }
 
           const lockBtn = document.getElementById("lockDeviceBtn");
