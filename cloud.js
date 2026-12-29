@@ -6,15 +6,19 @@ window.CloudEngine = (function () {
   const CFG_KEY = "wealthflow_cloud_config_v2";
   const LOG_KEY = "wealthflow_sync_logs_v2";
 
+  // Pre-bound Google Apps Script Web App URL (every endpoint is gated by SYNC_TOKEN; zero secrets stored here)
+  const PRESET_GS_ENDPOINT = "https://script.google.com/macros/s/AKfycbzzLlXbMVYnlQLs3xJII111Ght8mzz7CI7g1U8ZyW6f2UobnzQl4jclEFtkzcjprr7WWQ/exec";
+
   const DEFAULT_CONFIG = {
     provider: "google_sheets",
     enabled: false,
     autoSync: true,
     // Google Sheets Apps Script (Bidirectional)
-    gsEndpoint: "",
+    gsEndpoint: PRESET_GS_ENDPOINT,
     gsToken: "",
     gsSyncReadableSheets: true,
-    // IBKR Flex Web Service (optional, proxied securely via user's own Apps Script)
+    // IBKR Flex Web Service (server-managed privately inside Apps Script ScriptProperties, or local override)
+    ibkrServerManaged: false,
     ibkrToken: "",
     ibkrQueryIds: "",
     // Supabase
@@ -65,7 +69,9 @@ window.CloudEngine = (function () {
     try {
       const raw = localStorage.getItem(CFG_KEY);
       if (!raw) return { ...DEFAULT_CONFIG };
-      return { ...DEFAULT_CONFIG, ...JSON.parse(raw) };
+      const merged = { ...DEFAULT_CONFIG, ...JSON.parse(raw) };
+      if (!merged.gsEndpoint && PRESET_GS_ENDPOINT) merged.gsEndpoint = PRESET_GS_ENDPOINT;
+      return merged;
     } catch {
       return { ...DEFAULT_CONFIG };
     }
@@ -319,10 +325,10 @@ window.CloudEngine = (function () {
     }
   }
 
-  // ---- IBKR Flex Web Service Sync (via user's Apps Script v2 proxy) ----
-  async function syncIbkrFlex(cfg = loadConfig()) {
-    if (!cfg.gsEndpoint || !cfg.gsEndpoint.trim().startsWith("http")) {
-      throw new Error("请先配置并升级 Google Apps Script v2 链接作为安全代理");
+  // ---- Persist IBKR credentials privately into user's Google Apps Script ScriptProperties ----
+  async function saveIbkrConfigToServer(cfg = loadConfig()) {
+    if (!cfg.gsEndpoint || !cfg.gsEndpoint.trim().startsWith("http") || !cfg.gsToken) {
+      throw new Error("请先连接云端 Apps Script");
     }
     if (!cfg.ibkrToken || !cfg.ibkrQueryIds) {
       throw new Error("请填写 IBKR Flex Token 与 Query ID");
@@ -332,15 +338,48 @@ window.CloudEngine = (function () {
       redirect: "follow",
       headers: { "Content-Type": "text/plain;charset=utf-8" },
       body: JSON.stringify({
-        action: "sync_ibkr",
-        token: cfg.gsToken || "",
+        action: "save_ibkr_config",
+        token: cfg.gsToken.trim(),
         ibkrToken: cfg.ibkrToken.trim(),
         ibkrQueryIds: cfg.ibkrQueryIds.trim()
+      })
+    }, 15000);
+    const json = await res.json();
+    if (!res.ok || json.ok === false) {
+      throw new Error(json.error || `云端托管失败 (${res.status})`);
+    }
+    if (json.ibkrManaged) {
+      saveConfig({ ibkrServerManaged: true });
+      addLog("ok", `IBKR 凭证已安全托管至私有 Apps Script (${json.ibkrQueryCount || 1} 个查询，新设备免填)`);
+    }
+    return json;
+  }
+
+  // ---- IBKR Flex Web Service Sync (uses server-managed ScriptProperties or local override) ----
+  async function syncIbkrFlex(cfg = loadConfig()) {
+    if (!cfg.gsEndpoint || !cfg.gsEndpoint.trim().startsWith("http")) {
+      throw new Error("请先配置 Google Apps Script 链接作为安全代理");
+    }
+    if (!cfg.ibkrServerManaged && (!cfg.ibkrToken || !cfg.ibkrQueryIds)) {
+      throw new Error("请填写 IBKR Flex Token 与 Query ID（或在 Apps Script 托管）");
+    }
+    const res = await fetchWithTimeout(cfg.gsEndpoint.trim(), {
+      method: "POST",
+      redirect: "follow",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify({
+        action: "sync_ibkr",
+        token: cfg.gsToken || "",
+        ibkrToken: (cfg.ibkrToken || "").trim(),
+        ibkrQueryIds: (cfg.ibkrQueryIds || "").trim()
       })
     }, 35000);
     const json = await res.json();
     if (!res.ok || json.ok === false) {
       throw new Error(json.error || `IBKR 同步失败 (${res.status})`);
+    }
+    if (!cfg.ibkrServerManaged && cfg.ibkrToken && cfg.ibkrQueryIds) {
+      saveConfig({ ibkrServerManaged: true });
     }
     addLog("ok", `IBKR Flex 已拉取 (${json.positions ? json.positions.length : 0} 条持仓 · NAV $${json.totalNavUsd})`);
     return json;
@@ -398,6 +437,7 @@ window.CloudEngine = (function () {
 );`;
 
   return {
+    PRESET_GS_ENDPOINT,
     subscribe,
     getStatus,
     loadConfig,
@@ -408,6 +448,7 @@ window.CloudEngine = (function () {
     resetLocalData,
     pushToCloud,
     pullFromCloud,
+    saveIbkrConfigToServer,
     syncIbkrFlex,
     scheduleAutoSync,
     fetchLiveFxRates,

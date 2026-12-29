@@ -744,7 +744,7 @@
 
   function isIbkrConfigured() {
     const cfg = CloudEngine.loadConfig();
-    return Boolean(cfg.gsEndpoint && cfg.ibkrToken && cfg.ibkrQueryIds);
+    return Boolean(cfg.gsEndpoint && (cfg.ibkrServerManaged || (cfg.ibkrToken && cfg.ibkrQueryIds)));
   }
 
   /**
@@ -814,9 +814,9 @@
    */
   async function syncIbkrLive({ silent = false, writeBackToSheet = true, targetYear = null, targetMonthIdx = null } = {}) {
     const cfg = CloudEngine.loadConfig();
-    if (!cfg.gsEndpoint || !cfg.ibkrToken || !cfg.ibkrQueryIds) {
+    if (!isIbkrConfigured()) {
       if (!silent) {
-        showToast("请先在「云端 → IBKR 持仓同步」填写 IBKR Flex Token 与 Query ID", "error");
+        showToast("请先在「云端 → IBKR 持仓同步」填写或云端托管 IBKR 凭证", "error");
         openCloudModal();
       }
       return null;
@@ -3796,19 +3796,25 @@
 
           <!-- IBKR Flex Read-Only Portfolio Sync -->
           <details style="margin-bottom:14px;padding:10px 12px;border-radius:12px;background:var(--surface-subtle);border:1px solid var(--border);">
-            <summary style="cursor:pointer;font-size:12.5px;font-weight:700;color:var(--ink);">IBKR 持仓同步 (Flex Web Service 只读直连)</summary>
+            <summary style="cursor:pointer;font-size:12.5px;font-weight:700;color:var(--ink);">IBKR 持仓同步 (Flex Web Service 只读直连)${cfg.ibkrServerManaged ? " · 已云端托管" : ""}</summary>
             <div style="margin-top:10px;">
-              <div class="form-hint" style="margin-top:0;margin-bottom:10px;">
-                在 IBKR Client Portal → 业绩与报告 → Flex 查询中创建含「未平仓头寸 + 资产净值」的 XML 查询并启用 Flex Web Service（只读无交易权限，Token 有效期 1 年）。
-              </div>
+              ${cfg.ibkrServerManaged ? `
+                <div style="padding:8px 10px;border-radius:8px;background:var(--emerald-soft);color:#065f46;font-size:11.5px;font-weight:600;margin-bottom:10px;">
+                  ✓ IBKR Flex Token 与 Query ID 已安全托管在您的私有 Google Apps Script 云端（不存公开代码库），任意新设备仅需输入 1 个 SYNC_TOKEN 即可自动连接。如需更换 Token，在下方填入后点击「保存设置」即可覆盖更新。
+                </div>
+              ` : `
+                <div class="form-hint" style="margin-top:0;margin-bottom:10px;">
+                  填入后点击「保存设置」或「一键拉取」，会自动安全托管到您的私有 Apps Script 云端属性中，后续新设备无需再填。
+                </div>
+              `}
               <div class="form-row">
                 <div class="form-group">
-                  <label class="form-label">IBKR Flex Token</label>
-                  <input type="password" class="form-input" id="cfgIbkrToken" value="${escapeHtml(cfg.ibkrToken || "")}" placeholder="24位数字 Token" />
+                  <label class="form-label">IBKR Flex Token${cfg.ibkrServerManaged && !cfg.ibkrToken ? "（已云端托管，留空保持不变）" : ""}</label>
+                  <input type="password" class="form-input" id="cfgIbkrToken" value="${escapeHtml(cfg.ibkrToken || "")}" placeholder="${cfg.ibkrServerManaged ? "已云端安全托管（如需更新再填）" : "24位数字 Token"}" />
                 </div>
                 <div class="form-group">
                   <label class="form-label">Flex Query ID（多账户用逗号分隔）</label>
-                  <input type="text" class="form-input num" id="cfgIbkrQueryIds" value="${escapeHtml(cfg.ibkrQueryIds || "")}" placeholder="例如: 1029384,1029385" />
+                  <input type="text" class="form-input num" id="cfgIbkrQueryIds" value="${escapeHtml(cfg.ibkrQueryIds || "")}" placeholder="${cfg.ibkrServerManaged ? "已云端安全托管（如需更新再填）" : "例如: 1029384,1029385"}" />
                 </div>
               </div>
               <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
@@ -4074,8 +4080,18 @@
           });
 
           document.getElementById("cloudCloseBtn").addEventListener("click", closeModal);
-          document.getElementById("cloudSaveOnlyBtn").addEventListener("click", () => {
-            readFormIntoCfg();
+          document.getElementById("cloudSaveOnlyBtn").addEventListener("click", async () => {
+            const saved = readFormIntoCfg();
+            if (saved.provider === "google_sheets" && saved.gsEndpoint && saved.gsToken && saved.ibkrToken && saved.ibkrQueryIds) {
+              try {
+                await CloudEngine.saveIbkrConfigToServer(saved);
+                closeModal();
+                showToast("云端设置已保存，IBKR 凭证已托管至私有云端", "success");
+                return;
+              } catch {
+                // Fallback to local save toast if Apps Script hasn't been upgraded yet
+              }
+            }
             closeModal();
             showToast("云端储存设置已保存", "success");
           });
@@ -4218,11 +4234,17 @@
       hasRestoredInitialScroll = true;
     }, 60);
 
-    // Startup sync: 0) online SYNC_TOKEN revocation check, 1) pull non-IBKR cloud state, 2) auto-refresh IBKR
+    // Startup sync: 0) online SYNC_TOKEN revocation & IBKR托管 check, 1) auto-upload local IBKR creds to Apps Script, 2) pull cloud state, 3) auto-refresh IBKR
     (async function initCloudAndIbkrOnBoot() {
       const authCheck = await WealthAuth.revalidateTokenOnline();
       if (authCheck && authCheck.revoked) return;
-      const cfg = CloudEngine.loadConfig();
+      let cfg = CloudEngine.loadConfig();
+      if (cfg.provider === "google_sheets" && cfg.gsEndpoint && cfg.gsToken && cfg.ibkrToken && cfg.ibkrQueryIds && !cfg.ibkrServerManaged) {
+        try {
+          await CloudEngine.saveIbkrConfigToServer(cfg);
+          cfg = CloudEngine.loadConfig();
+        } catch {}
+      }
       if (cfg.enabled && CloudEngine.isConfigured(cfg)) {
         try {
           const remote = await CloudEngine.pullFromCloud(cfg, "smart");

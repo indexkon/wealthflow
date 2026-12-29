@@ -25,14 +25,14 @@
           <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
         </svg>
       </div>
-      <div class="auth-title">WealthFlow · 云端密钥校验</div>
+      <div class="auth-title">WealthFlow</div>
       <div class="auth-subtitle">
-        新设备首次打开需校验云端 <code>SYNC_TOKEN</code>，通过后本机持久免密。
+        输入私有访问密钥，一键激活云端表格与 IBKR 实时连接
       </div>
 
-      <div id="authEndpointSummary" style="display:none;align-items:center;justify-content:space-between;gap:8px;padding:8px 11px;border-radius:10px;background:var(--surface-muted);margin-bottom:10px;font-size:12px;color:var(--ink-secondary);">
-        <span>已记住云端 Apps Script 地址</span>
-        <button type="button" id="authEditEndpointBtn" style="border:none;background:none;color:var(--accent);font-weight:700;cursor:pointer;font-size:12px;">修改地址</button>
+      <div id="authEndpointSummary" style="display:none;align-items:center;justify-content:space-between;gap:8px;padding:7px 11px;border-radius:10px;background:var(--emerald-soft);color:#065f46;margin-bottom:12px;font-size:11.5px;font-weight:600;">
+        <span>✓ 已预连云端同步服务与 IBKR 网关</span>
+        <button type="button" id="authEditEndpointBtn" style="border:none;background:none;color:#047857;font-weight:700;cursor:pointer;font-size:11.5px;text-decoration:underline;">切换</button>
       </div>
 
       <div id="authEndpointGroup" style="margin-bottom:10px;text-align:left;">
@@ -41,16 +41,16 @@
       </div>
 
       <div style="text-align:left;">
-        <label class="form-label" for="authTokenInput">访问密钥（与 Apps Script 的 SYNC_TOKEN 一致）</label>
+        <label class="form-label" for="authTokenInput">访问密钥 (SYNC_TOKEN)</label>
         <div class="auth-input-wrap">
-          <input type="password" id="authTokenInput" class="form-input auth-input" placeholder="请输入 SYNC_TOKEN" autocomplete="current-password" />
+          <input type="password" id="authTokenInput" class="form-input auth-input" placeholder="请输入访问密钥" autocomplete="current-password" />
           <button type="button" id="authToggleVis" class="auth-vis-btn">显示</button>
         </div>
       </div>
 
       <div id="authErrorMsg" class="auth-error"></div>
-      <button type="button" id="authUnlockBtn" class="btn btn-primary auth-submit-btn">联网校验并解锁本设备</button>
-      <div class="auth-foot">实时云端校验 · 仓库零硬编码密钥与零隐私数据</div>
+      <button type="button" id="authUnlockBtn" class="btn btn-primary auth-submit-btn">验证并一键激活</button>
+      <div class="auth-foot">一次激活 · 本机免密 · 券商凭证仅存私有云端</div>
     </div>
   </div>
 

@@ -65,7 +65,12 @@ window.WealthAuth = (function () {
           error: isTokenErr ? "密钥校验失败：与云端 Apps Script 中的 SYNC_TOKEN 不一致" : msg
         };
       }
-      return { ok: true, invalidToken: false };
+      return {
+        ok: true,
+        invalidToken: false,
+        ibkrManaged: Boolean(json.ibkrManaged),
+        ibkrQueryCount: Number(json.ibkrQueryCount) || 0
+      };
     } catch (err) {
       return {
         ok: false,
@@ -78,7 +83,7 @@ window.WealthAuth = (function () {
     }
   }
 
-  function markDeviceUnlocked(endpoint, token) {
+  function markDeviceUnlocked(endpoint, token, verifyMeta = {}) {
     const record = {
       mode: "apps_script_sync_token",
       endpoint: String(endpoint).trim(),
@@ -88,12 +93,14 @@ window.WealthAuth = (function () {
     localStorage.setItem(AUTH_KEY, JSON.stringify(record));
 
     if (window.CloudEngine) {
+      const prev = window.CloudEngine.loadConfig();
       window.CloudEngine.saveConfig({
         provider: "google_sheets",
         enabled: true,
         autoSync: true,
         gsEndpoint: String(endpoint).trim(),
-        gsToken: String(token).trim()
+        gsToken: String(token).trim(),
+        ibkrServerManaged: Boolean(verifyMeta.ibkrManaged || prev.ibkrServerManaged)
       });
     }
   }
@@ -121,7 +128,10 @@ window.WealthAuth = (function () {
       lockDevice("云端 Apps Script 的 SYNC_TOKEN 已变更，请重新输入新密钥完成本设备校验");
       return { ok: false, revoked: true };
     }
-    return { ok: true };
+    if (result.ok && result.ibkrManaged && !cfg.ibkrServerManaged) {
+      window.CloudEngine.saveConfig({ ibkrServerManaged: true });
+    }
+    return { ok: true, ibkrManaged: Boolean(result.ibkrManaged) };
   }
 
   function ensureUnlocked(onUnlocked) {
@@ -161,7 +171,8 @@ window.WealthAuth = (function () {
       }
     } catch {}
 
-    const savedEndpoint = (cfg.gsEndpoint || "").trim();
+    const presetEndpoint = (window.CloudEngine && window.CloudEngine.PRESET_GS_ENDPOINT) || "";
+    const savedEndpoint = (cfg.gsEndpoint || presetEndpoint || "").trim();
     if (endpointInput) endpointInput.value = savedEndpoint;
 
     if (savedEndpoint && endpointGroup && endpointSummary) {
@@ -214,7 +225,7 @@ window.WealthAuth = (function () {
 
       const res = await verifyOnlineWithAppsScript(ep, tk);
       if (res.ok) {
-        markDeviceUnlocked(ep, tk);
+        markDeviceUnlocked(ep, tk, res);
         overlay.style.display = "none";
         if (appShell) appShell.style.visibility = "visible";
         onUnlocked();
@@ -222,7 +233,7 @@ window.WealthAuth = (function () {
         if (err) err.textContent = res.error || "校验失败";
         if (btn) {
           btn.disabled = false;
-          btn.textContent = "联网校验并解锁本设备";
+          btn.textContent = "验证并一键激活";
         }
         if (tokenInput) {
           tokenInput.focus();

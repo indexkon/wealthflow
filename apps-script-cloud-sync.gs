@@ -17,9 +17,19 @@
  * 4. （可选）如需自动检测表格手动修改：在左侧「触发器」为 onSheetEdit 添加「编辑时」触发器
  */
 
-const SYNC_TOKEN = "change-me-secret-2026"; // 请修改为您的私有密钥（与 HTML 保持一致）
+const SYNC_TOKEN = "change-me-secret-2026"; // 请修改为您的私有密钥（新设备只需输入这 1 个密钥即可全部激活）
+const IBKR_FLEX_TOKEN = "";                 // 可选：填在您私有的 Apps Script 内，或由已配置设备自动托管到 ScriptProperties（绝不提交到 GitHub）
+const IBKR_QUERY_IDS = "";                  // 可选：多账户用逗号分隔，例如 "1029384,1029385"
 const STATE_SHEET = "_CloudAppState";
 const CHUNK_SIZE = 45000;
+
+function getIbkrServerCreds_() {
+  const sp = PropertiesService.getScriptProperties();
+  const token = String(IBKR_FLEX_TOKEN || sp.getProperty("IBKR_FLEX_TOKEN") || "").trim();
+  const queryIds = String(IBKR_QUERY_IDS || sp.getProperty("IBKR_QUERY_IDS") || "").trim();
+  const count = queryIds ? queryIds.split(/[,，\s]+/).filter(Boolean).length : 0;
+  return { token: token, queryIds: queryIds, configured: Boolean(token && queryIds), queryCount: count };
+}
 
 /**
  * 首次开启 IBKR 同步前，在 Apps Script 编辑器顶部选中本函数并点击一次「运行 (Run)」，
@@ -73,7 +83,14 @@ function doGet(e) {
     }
     // Lightweight fast token verification endpoint for new device unlock & online revocation check
     if (params.action === "verify") {
-      return jsonOut_({ ok: true, valid: true, serverTime: new Date().toISOString() });
+      const ibkr = getIbkrServerCreds_();
+      return jsonOut_({
+        ok: true,
+        valid: true,
+        ibkrManaged: ibkr.configured,
+        ibkrQueryCount: ibkr.queryCount,
+        serverTime: new Date().toISOString()
+      });
     }
     const mode = params.mode || "smart"; // smart | from_sheet | state_only
     const baseState = readCloudState_();
@@ -124,8 +141,29 @@ function doPost(e) {
       return jsonOut_({ ok: false, error: "Invalid sync token (密钥校验失败)" });
     }
 
+    if (body.action === "save_ibkr_config") {
+      const sp = PropertiesService.getScriptProperties();
+      const newTok = String(body.ibkrToken || "").trim();
+      const newQids = String(body.ibkrQueryIds || "").trim();
+      if (newTok) sp.setProperty("IBKR_FLEX_TOKEN", newTok);
+      if (newQids) sp.setProperty("IBKR_QUERY_IDS", newQids);
+      const ibkr = getIbkrServerCreds_();
+      return jsonOut_({ ok: true, ibkrManaged: ibkr.configured, ibkrQueryCount: ibkr.queryCount });
+    }
+
     if (body.action === "sync_ibkr") {
-      return jsonOut_(syncIbkrFlex_(body.ibkrToken, body.ibkrQueryIds));
+      const serverCreds = getIbkrServerCreds_();
+      const providedTok = String(body.ibkrToken || "").trim();
+      const providedQids = String(body.ibkrQueryIds || "").trim();
+      const effTok = providedTok || serverCreds.token;
+      const effQids = providedQids || serverCreds.queryIds;
+      // Auto-persist IBKR credentials privately into Apps Script ScriptProperties so future new devices need only SYNC_TOKEN
+      if (providedTok && providedQids && !serverCreds.configured) {
+        const sp = PropertiesService.getScriptProperties();
+        sp.setProperty("IBKR_FLEX_TOKEN", providedTok);
+        sp.setProperty("IBKR_QUERY_IDS", providedQids);
+      }
+      return jsonOut_(syncIbkrFlex_(effTok, effQids));
     }
 
     if (!body.data) {
