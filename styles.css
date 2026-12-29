@@ -42,21 +42,26 @@
   -webkit-tap-highlight-color: transparent;
 }
 
-html, body {
+html {
   margin: 0;
   padding: 0;
   width: 100%;
-  max-width: 100vw;
+  overflow-x: clip;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
   min-height: 100dvh;
-  overflow-x: hidden;
   background: var(--bg);
   color: var(--ink);
   font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif;
   font-size: 14px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
-  -webkit-text-size-adjust: 100%;
-  text-size-adjust: 100%;
   touch-action: manipulation;
   overscroll-behavior-y: none;
 }
@@ -183,11 +188,9 @@ body.mobile-preview .hide-in-mobile-preview {
 /* App Shell */
 .app-shell {
   width: 100%;
-  max-width: 100vw;
   min-height: 100dvh;
   display: flex;
   flex-direction: column;
-  overflow-x: clip;
 }
 
 /* Top Header */
@@ -1110,7 +1113,7 @@ body.mobile-preview .hide-in-mobile-preview {
 /* Charts */
 .chart-box {
   width: 100%;
-  overflow-x: auto;
+  overflow: hidden;
 }
 
 .chart-svg {
@@ -1827,9 +1830,71 @@ body.mobile-preview .hide-in-mobile-preview {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
+  /* No horizontal scrolling on mobile: wrap pills & show all months in a clean grid */
+  .pill-strip {
+    flex-wrap: wrap;
+    overflow-x: visible;
+    gap: 6px;
+  }
+
+  .month-strip {
+    display: grid !important;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 6px;
+    width: 100%;
+    overflow: visible;
+  }
+
+  .month-strip .month-pill {
+    min-width: 0;
+    width: 100%;
+    padding: 6px 2px;
+    font-size: 12px;
+    border-radius: 10px;
+  }
+
+  /* Compact 3-column account split on mobile (visible at a glance, no vertical bloat) */
   .acct-split-grid {
-    grid-template-columns: 1fr;
-    gap: 8px;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .acct-split-card {
+    padding: 9px 8px;
+  }
+
+  .acct-split-card .split-amt {
+    font-size: 13.5px !important;
+  }
+
+  .acct-split-card .split-meta {
+    font-size: 10px !important;
+  }
+
+  /* Compact yearly inflow table on mobile without horizontal scroll */
+  .compact-mobile-table {
+    overflow-x: visible;
+  }
+
+  .compact-mobile-table .matrix-table {
+    table-layout: fixed;
+    width: 100%;
+    font-size: 11px;
+  }
+
+  .compact-mobile-table .matrix-table th,
+  .compact-mobile-table .matrix-table td {
+    padding: 7px 4px;
+    position: static;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .compact-mobile-table .matrix-table th:first-child,
+  .compact-mobile-table .matrix-table td:first-child {
+    width: 44px;
   }
 
   .donut-layout {

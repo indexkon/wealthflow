@@ -708,14 +708,14 @@
       <div class="toolbar-row">
         <div class="pill-strip">
           ${state.flow.yearsOrder.map((y) => `
-            <button class="pill ${y === yrKey ? "active" : ""}" data-flow-year="${escapeHtml(y)}">${escapeHtml(y)} 年</button>
+            <button class="pill ${y === yrKey ? "active" : ""}" data-flow-year="${escapeHtml(y)}">${escapeHtml(y)}</button>
           `).join("")}
-          <button class="pill add-pill" id="addYearBtn">+ 添加年份</button>
+          <button class="pill add-pill" id="addYearBtn">+ 年份</button>
         </div>
 
         <div class="seg-control">
-          <button class="seg-btn ${ui.flowViewMode === "detail" ? "active" : ""}" data-flow-view="detail">月度卡片</button>
-          <button class="seg-btn ${ui.flowViewMode === "matrix" ? "active" : ""}" data-flow-view="matrix">全景表格</button>
+          <button class="seg-btn ${ui.flowViewMode === "detail" ? "active" : ""}" data-flow-view="detail">卡片</button>
+          <button class="seg-btn ${ui.flowViewMode === "matrix" ? "active" : ""}" data-flow-view="matrix">表格</button>
         </div>
       </div>
 
@@ -724,33 +724,33 @@
         <div class="hero-top">
           <div>
             <div class="hero-label">
-              <span>${escapeHtml(yrKey)} · ${escapeHtml(monthLabel)} 现金与券商总额</span>
+              <span>${escapeHtml(yrKey)} ${escapeHtml(monthLabel)} · 现金总额</span>
             </div>
-            <div class="hero-value num">${fmtMoney(fromHkd(curCashHkd, dispCurr), dispCurr, dispCurr === "HKD" ? 0 : 0)}</div>
+            <div class="hero-value num">${fmtMoney(fromHkd(curCashHkd, dispCurr), dispCurr, 0)}</div>
             <div class="hero-subline">
               ${cashDiffHkd !== null ? `
                 <span class="delta-badge ${cashDiffHkd >= 0 ? "up" : "down"} num">
                   ${cashDiffHkd >= 0 ? "▲" : "▼"} ${fmtMoney(fromHkd(Math.abs(cashDiffHkd), dispCurr), dispCurr, 0)}
                   ${cashDiffPct !== null ? ` (${cashDiffPct >= 0 ? "+" : ""}${cashDiffPct.toFixed(1)}%)` : ""}
                 </span>
-                <span>环比上月 (${escapeHtml(yr.months[mIdx - 1])})</span>
-              ` : `<span class="delta-badge neutral">年初首月基准</span>`}
+                <span>vs ${escapeHtml(yr.months[mIdx - 1])}</span>
+              ` : `<span class="delta-badge neutral">首月</span>`}
             </div>
           </div>
-          <button class="btn btn-sm" style="background:rgba(255,255,255,0.14);color:#fff;border-color:rgba(255,255,255,0.2);" id="flowQuickAddMonthBtn">+ 添加月份</button>
+          <button class="btn btn-sm" style="background:rgba(255,255,255,0.14);color:#fff;border-color:rgba(255,255,255,0.2);" id="flowQuickAddMonthBtn">+ 月份</button>
         </div>
 
         <div class="hero-metrics">
           <div class="hero-metric-item">
-            <div class="hero-metric-label">当月信用卡结单</div>
+            <div class="hero-metric-label">本月信用卡</div>
             <div class="hero-metric-val num">${fmtMoney(fromHkd(curCardHkd, dispCurr), dispCurr, 0)}</div>
           </div>
           <div class="hero-metric-item">
-            <div class="hero-metric-label">全年累计卡消费</div>
+            <div class="hero-metric-label">全年信用卡</div>
             <div class="hero-metric-val num">${fmtMoney(fromHkd(yearTotalCardHkd, dispCurr), dispCurr, 0)}</div>
           </div>
           <div class="hero-metric-item">
-            <div class="hero-metric-label">活跃结余账户</div>
+            <div class="hero-metric-label">活跃账户</div>
             <div class="hero-metric-val num">${activeAccountsCount} / ${yr.bankAccounts.length}</div>
           </div>
         </div>
@@ -759,15 +759,10 @@
       <!-- Interactive Trend Chart -->
       <div class="card">
         <div class="card-header">
-          <div>
-            <div class="card-title">
-              ${ui.flowChartMode === "cash" ? `${escapeHtml(yrKey)} 月度结余走势` : `${escapeHtml(yrKey)} 月度信用卡支出`}
-            </div>
-            <div class="card-subtitle">点击图表任意月份可快速切换编辑 · 橙点代表有月度备注</div>
-          </div>
+          <div class="card-title">${escapeHtml(yrKey)} ${ui.flowChartMode === "cash" ? "结余走势" : "信用卡支出"}</div>
           <div class="seg-control">
-            <button class="seg-btn ${ui.flowChartMode === "cash" ? "active" : ""}" data-flow-chart="cash">现金走势</button>
-            <button class="seg-btn ${ui.flowChartMode === "card" ? "active" : ""}" data-flow-chart="card">信用卡账单</button>
+            <button class="seg-btn ${ui.flowChartMode === "cash" ? "active" : ""}" data-flow-chart="cash">现金</button>
+            <button class="seg-btn ${ui.flowChartMode === "card" ? "active" : ""}" data-flow-chart="card">信用卡</button>
           </div>
         </div>
         <div class="chart-box">
@@ -776,14 +771,14 @@
       </div>
 
       ${ui.flowViewMode === "detail" ? `
-        <!-- Month Selector Strip (Newest Month on Far Left + Add Month on Left) -->
+        <!-- Month Selector Strip (Grid on Mobile = Zero Horizontal Scroll) -->
         <div class="toolbar-row" style="margin-bottom:12px;">
-          <div class="pill-strip" style="flex:1;">
+          <div class="pill-strip month-strip" style="flex:1;">
             <button class="pill add-pill month-pill" id="addMonthPillBtn">+ 月</button>
             ${monthsNewestFirst.map(({ m, idx }) => `
               <button class="pill month-pill ${idx === mIdx ? "active" : ""}" data-select-month="${idx}">
                 <span>${escapeHtml(m)}</span>
-                ${(yr.comments[idx] || "").trim() ? `<span class="comment-dot" title="有月度备注"></span>` : ""}
+                ${(yr.comments[idx] || "").trim() ? `<span class="comment-dot" title="有备注"></span>` : ""}
               </button>
             `).join("")}
           </div>
@@ -792,13 +787,13 @@
         <!-- Monthly Comment Banner -->
         <div class="comment-banner ${currentComment ? "" : "empty"}">
           <div style="flex:1;min-width:0;">
-            <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;color:${currentComment ? "#b45309" : "#64748b"};margin-bottom:3px;">
-              ${escapeHtml(yrKey)} ${escapeHtml(monthLabel)} · Comment 月度备忘
+            <div style="font-size:11px;font-weight:700;color:${currentComment ? "#b45309" : "#64748b"};margin-bottom:2px;">
+              ${escapeHtml(monthLabel)} 备注
             </div>
-            <div class="comment-text">${currentComment ? escapeHtml(currentComment) : "暂无月度备注（如交租、大额入账、保险、旅游等）"}</div>
+            <div class="comment-text">${currentComment ? escapeHtml(currentComment) : "暂无备注"}</div>
           </div>
           <div style="display:flex;gap:6px;flex-shrink:0;">
-            <button class="btn btn-sm btn-ghost" id="editMonthCommentBtn">${currentComment ? "编辑备注" : "+ 添加 Comment"}</button>
+            <button class="btn btn-sm btn-ghost" id="editMonthCommentBtn">${currentComment ? "编辑" : "+ 备注"}</button>
             ${commentsSummary.length ? `<button class="btn btn-sm btn-ghost" id="toggleAllCommentsBtn">全年(${commentsSummary.length})</button>` : ""}
           </div>
         </div>
@@ -828,15 +823,12 @@
           <!-- Bank & Brokerage Balances -->
           <div class="card">
             <div class="card-header">
-              <div>
-                <div class="card-title">银行与券商结余</div>
-                <div class="card-subtitle">点击任意账户修改金额（支持逗号或 + 号自动求和）</div>
-              </div>
+              <div class="card-title">账户结余</div>
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                <button class="btn btn-sm btn-ghost" id="flowSyncIbkrBtn" ${ibkrSyncInFlight ? "disabled" : ""} title="直接从 IBKR 接口拉取净值更新，并双向写回 Google Sheet">${ibkrSyncInFlight ? "同步IBKR..." : "刷新 IBKR"}</button>
+                <button class="btn btn-sm btn-ghost" id="flowSyncIbkrBtn" ${ibkrSyncInFlight ? "disabled" : ""}>${ibkrSyncInFlight ? "同步中" : "同步IBKR"}</button>
                 <label class="switch-label" style="color:var(--ink-muted);">
                   <input type="checkbox" class="switch-input" id="hideZeroAccountsToggle" ${hideZero ? "checked" : ""}/>
-                  <span>隐藏0元</span>
+                  <span>隐藏0</span>
                 </label>
                 <button class="btn btn-sm btn-ghost" id="addBankAcctBtn">+ 账户</button>
               </div>
@@ -858,13 +850,12 @@
                       <div style="min-width:0;flex:1;">
                         <div class="ledger-name">
                           <span>${escapeHtml(acct.name)}</span>
-                          <span class="tag tag-rating">${acct.category === "broker" ? "券商" : "银行"}</span>
-                          ${isIbkrLatest ? `<span class="tag tag-ibkr-live">IBKR 接口直连</span>` : ""}
+                          ${isIbkrLatest ? `<span class="tag tag-ibkr-live">直连</span>` : ""}
                           ${formula ? `<span class="tag tag-formula">=${escapeHtml(formula)}</span>` : ""}
                         </div>
                         ${valHkd > 0 ? `
                           <div class="share-bar"><div class="share-bar-fill" style="width:${Math.min(100, Math.max(2, share)).toFixed(1)}%"></div></div>
-                        ` : `<div class="ledger-meta">点击录入 ${escapeHtml(monthLabel)} 结余</div>`}
+                        ` : `<div class="ledger-meta">—</div>`}
                       </div>
                     </div>
                     <div class="ledger-right">
@@ -885,13 +876,12 @@
           <div class="card">
             <div class="card-header">
               <div>
-                <div class="card-title">信用卡结单金额</div>
+                <div class="card-title">信用卡账单</div>
                 <div class="card-subtitle">
-                  ${escapeHtml(monthLabel)} 合计 <strong class="num" style="color:var(--rose);">${fmtMoney(fromHkd(curCardHkd, dispCurr), dispCurr, 0)}</strong>
-                  ${cardDiffHkd !== null ? ` (${cardDiffHkd >= 0 ? "+" : ""}${fmtMoney(fromHkd(cardDiffHkd, dispCurr), dispCurr, 0)} 环比)` : ""}
+                  合计 <strong class="num" style="color:var(--rose);">${fmtMoney(fromHkd(curCardHkd, dispCurr), dispCurr, 0)}</strong>
                 </div>
               </div>
-              <button class="btn btn-sm btn-ghost" id="addCardAcctBtn">+ 信用卡</button>
+              <button class="btn btn-sm btn-ghost" id="addCardAcctBtn">+ 卡片</button>
             </div>
 
             <div class="ledger-list">
@@ -920,7 +910,7 @@
                         ` : ""}
                         ${valHkd > 0 ? `
                           <div class="share-bar"><div class="share-bar-fill card-fill" style="width:${Math.min(100, Math.max(2, share)).toFixed(1)}%"></div></div>
-                        ` : `<div class="ledger-meta">本期无结单 · 点击录入或添加子卡分项</div>`}
+                        ` : `<div class="ledger-meta">无账单</div>`}
                       </div>
                     </div>
                     <div class="ledger-right">
@@ -1677,36 +1667,36 @@
       <div class="hero-card asset-hero">
         <div class="hero-top">
           <div>
-            <div class="hero-label">当前资产总规模 (${state.settings.includeBabyAssets ? "含宝宝合并口径" : "个人核心口径"})</div>
+            <div class="hero-label">资产总规模${state.settings.includeBabyAssets ? " · 含宝宝" : ""}</div>
             <div class="hero-value num">${fmtMoney(fromHkd(t.grandTotalHkd, dispCurr), dispCurr, 0)}</div>
             <div class="hero-subline num">
-              <span>HK$ ${fmtPlain(t.grandTotalHkd, 0)}</span>
+              <span>HK$${fmtPlain(t.grandTotalHkd, 0)}</span>
               <span>·</span>
-              <span>US$ ${fmtPlain(fromHkd(t.grandTotalHkd, "USD"), 0)}</span>
+              <span>US$${fmtPlain(fromHkd(t.grandTotalHkd, "USD"), 0)}</span>
               <span>·</span>
-              <span>€ ${fmtPlain(fromHkd(t.grandTotalHkd, "EUR"), 0)}</span>
+              <span>€${fmtPlain(fromHkd(t.grandTotalHkd, "EUR"), 0)}</span>
             </div>
           </div>
 
-          <label class="switch-label" style="color:rgba(255,255,255,0.9);background:rgba(255,255,255,0.12);padding:6px 10px;border-radius:999px;">
+          <label class="switch-label" style="color:rgba(255,255,255,0.9);background:rgba(255,255,255,0.12);padding:5px 9px;border-radius:999px;">
             <input type="checkbox" class="switch-input" id="includeBabyToggle" ${state.settings.includeBabyAssets ? "checked" : ""}/>
-            <span>计入宝宝资产</span>
+            <span>含宝宝</span>
           </label>
         </div>
 
         <div class="hero-metrics">
           <div class="hero-metric-item">
-            <div class="hero-metric-label">债券净市值 (联动Bond)</div>
+            <div class="hero-metric-label">债券净值</div>
             <div class="hero-metric-val num">${fmtMoney(fromHkd(t.bondMvHkd, dispCurr), dispCurr, 0)}</div>
           </div>
           <div class="hero-metric-item">
-            <div class="hero-metric-label">债券市值波动</div>
+            <div class="hero-metric-label">债券盈亏</div>
             <div class="hero-metric-val num" style="color:${t.bondFluctUsd >= 0 ? "#6ee7b7" : "#fda4af"};">
               ${t.bondFluctUsd >= 0 ? "+" : ""}${fmtMoney(convertCurrency(t.bondFluctUsd, "USD", dispCurr), dispCurr, 0)}
             </div>
           </div>
           <div class="hero-metric-item">
-            <div class="hero-metric-label">历年大额累计流入</div>
+            <div class="hero-metric-label">累计流入</div>
             <div class="hero-metric-val num">${fmtMoney(fromHkd(totalHistoricalInflowHkd, dispCurr), dispCurr, 0)}</div>
           </div>
         </div>
@@ -1718,11 +1708,8 @@
         <div>
           <div class="card">
             <div class="card-header">
-              <div>
-                <div class="card-title">资产结构分布</div>
-                <div class="card-subtitle">按最新汇率实时折算 (${escapeHtml(dispCurr)})</div>
-              </div>
-              <button class="btn btn-sm btn-ghost" id="addAssetHoldingBtn">+ 新增资产</button>
+              <div class="card-title">资产分布</div>
+              <button class="btn btn-sm btn-ghost" id="addAssetHoldingBtn">+ 资产</button>
             </div>
 
             <div class="donut-layout">
@@ -1756,10 +1743,10 @@
           <!-- Core & Insurance Asset Ledger -->
           <div class="card">
             <div class="card-header">
-              <div class="card-title">资产明细账户</div>
+              <div class="card-title">资产明细</div>
               <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                <button class="btn btn-sm btn-ghost" id="assetSyncIbkrBtn" ${ibkrSyncInFlight ? "disabled" : ""} title="从 IBKR 接口直连更新债券组合净市值与股票，并写回 Google Sheet">${ibkrSyncInFlight ? "同步IBKR..." : "刷新 IBKR"}</button>
-                <button class="btn btn-sm btn-ghost" id="syncLiquidFromFlowBtn" title="读取 Flow 最新月银行现金余额更新流动资金">同步Flow银行现金</button>
+                <button class="btn btn-sm btn-ghost" id="assetSyncIbkrBtn" ${ibkrSyncInFlight ? "disabled" : ""}>${ibkrSyncInFlight ? "同步中" : "同步IBKR"}</button>
+                <button class="btn btn-sm btn-ghost" id="syncLiquidFromFlowBtn">同步现金</button>
               </div>
             </div>
 
@@ -1768,12 +1755,12 @@
               <div class="ledger-row" id="jumpToBondFromAsset" style="background:#eff6ff;border-color:rgba(37,99,235,0.16);">
                 <div class="ledger-left">
                   ${BankIcons.renderHtml("IBKR", "ibkr", "broker")}
-                  <div>
+                  <div style="min-width:0;">
                     <div class="ledger-name">
-                      <span>债券组合净市值 (${state.bonds.length} 支)</span>
-                      <span class="tag tag-ibkr-live">IBKR 接口直连</span>
+                      <span>债券组合 (${state.bonds.length})</span>
+                      <span class="tag tag-ibkr-live">直连</span>
                     </div>
-                    <div class="ledger-meta num">成本 $${fmtPlain(t.bondCostUsd, 0)} · 盈亏 ${t.bondFluctUsd >= 0 ? "+" : ""}$${fmtPlain(t.bondFluctUsd, 0)} USD${state.ibkrLastReport ? ` · 同步 ${escapeHtml(state.ibkrLastReport.syncedAt || state.ibkrLastReport.asOfDate)}` : ""}</div>
+                    <div class="ledger-meta num">成本 $${fmtPlain(t.bondCostUsd, 0)} · 盈亏 ${t.bondFluctUsd >= 0 ? "+" : ""}$${fmtPlain(t.bondFluctUsd, 0)}</div>
                   </div>
                 </div>
                 <div class="ledger-right">
@@ -1793,7 +1780,7 @@
                           <span>${escapeHtml(h.name)}</span>
                           <span class="tag tag-rating">${escapeHtml(h.currency)}</span>
                         </div>
-                        <div class="ledger-meta">${escapeHtml(h.note || "点击编辑金额")}</div>
+                        ${h.note ? `<div class="ledger-meta">${escapeHtml(h.note)}</div>` : ""}
                       </div>
                     </div>
                     <div class="ledger-right">
@@ -1808,8 +1795,8 @@
             <!-- Baby Sub-portfolio -->
             <div style="margin-top:14px;padding-top:12px;border-top:1px dashed var(--border-strong);">
               <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
-                <span style="font-size:12.5px;font-weight:700;color:var(--gold);">宝宝资产子账户 (小计 ${fmtMoney(fromHkd(t.babyHkd, dispCurr), dispCurr, 0)})</span>
-                <span class="tag tag-joint">${state.settings.includeBabyAssets ? "已计入总规模" : "独立统计"}</span>
+                <span style="font-size:12.5px;font-weight:700;color:var(--gold);">宝宝资产 · ${fmtMoney(fromHkd(t.babyHkd, dispCurr), dispCurr, 0)}</span>
+                <span class="tag tag-joint">${state.settings.includeBabyAssets ? "已计入" : "独立"}</span>
               </div>
               <div class="ledger-list">
                 ${babyItems.map((h) => {
@@ -1823,7 +1810,7 @@
                             <span>${escapeHtml(h.name)}</span>
                             <span class="tag tag-rating">${escapeHtml(h.currency)}</span>
                           </div>
-                          <div class="ledger-meta">${escapeHtml(h.note || "")}</div>
+                          ${h.note ? `<div class="ledger-meta">${escapeHtml(h.note)}</div>` : ""}
                         </div>
                       </div>
                       <div class="ledger-right">
@@ -1843,10 +1830,10 @@
           <div class="card">
             <div class="card-header">
               <div>
-                <div class="card-title">大额资金流入追踪</div>
-                <div class="card-subtitle">历年累计 ${fmtMoney(fromHkd(totalHistoricalInflowHkd, dispCurr), dispCurr, 0)} · 支持逐笔记录</div>
+                <div class="card-title">大额流入</div>
+                <div class="card-subtitle">累计 ${fmtMoney(fromHkd(totalHistoricalInflowHkd, dispCurr), dispCurr, 0)}</div>
               </div>
-              <button class="btn btn-sm btn-primary" id="addInflowBtn">+ 记录大额流入</button>
+              <button class="btn btn-sm btn-primary" id="addInflowBtn">+ 记录</button>
             </div>
 
             <!-- Yearly Stacked Bar Chart -->
@@ -1861,20 +1848,20 @@
 
             <div class="toolbar-row" style="margin-bottom:10px;">
               <div class="seg-control">
-                <button class="seg-btn ${ui.assetInflowView === "log" ? "active" : ""}" data-inflow-view="log">逐笔明细 (${state.asset.inflows.length})</button>
-                <button class="seg-btn ${ui.assetInflowView === "yearly" ? "active" : ""}" data-inflow-view="yearly">年度汇总 (2021-2026)</button>
+                <button class="seg-btn ${ui.assetInflowView === "log" ? "active" : ""}" data-inflow-view="log">明细 (${state.asset.inflows.length})</button>
+                <button class="seg-btn ${ui.assetInflowView === "yearly" ? "active" : ""}" data-inflow-view="yearly">年度汇总</button>
               </div>
             </div>
 
             ${ui.assetInflowView === "log" ? `
               <div class="pill-strip" style="margin-bottom:10px;">
-                <button class="pill btn-sm ${ui.assetInflowYearFilter === "ALL" ? "active" : ""}" data-inflow-yr="ALL">全部 (${state.asset.inflows.length})</button>
+                <button class="pill btn-sm ${ui.assetInflowYearFilter === "ALL" ? "active" : ""}" data-inflow-yr="ALL">全部</button>
                 ${inflowYears.map((y) => `
                   <button class="pill btn-sm ${ui.assetInflowYearFilter === y ? "active" : ""}" data-inflow-yr="${y}">${y}</button>
                 `).join("")}
               </div>
               <div style="font-size:12px;color:var(--ink-muted);margin-bottom:8px;">
-                当前筛选合计：<strong class="num" style="color:var(--emerald);">${fmtMoney(fromHkd(filteredInflowSumHkd, dispCurr), dispCurr, 0)}</strong>
+                筛选合计 <strong class="num" style="color:var(--emerald);">${fmtMoney(fromHkd(filteredInflowSumHkd, dispCurr), dispCurr, 0)}</strong>
               </div>
               <div class="ledger-list">
                 ${filteredInflows.map((inf) => `
@@ -1886,7 +1873,7 @@
                           <span>${escapeHtml(inf.source)}</span>
                           <span class="tag tag-source">${escapeHtml(inf.date)}</span>
                         </div>
-                        <div class="ledger-meta">${escapeHtml(inf.note || (inf.group === "col2" || inf.group === "zhangjiguo" ? `归类：${inflowLabels.col2}` : (inf.group === "col1" || inf.group === "duweiqing") ? `归类：${inflowLabels.col1}` : `归类：${inflowLabels.cash}`))}</div>
+                        ${inf.note ? `<div class="ledger-meta">${escapeHtml(inf.note)}</div>` : ""}
                       </div>
                     </div>
                     <div class="ledger-right">
@@ -1897,15 +1884,15 @@
                 `).join("")}
               </div>
             ` : `
-              <div class="matrix-wrap">
+              <div class="matrix-wrap compact-mobile-table">
                 <table class="matrix-table num">
                   <thead>
                     <tr>
-                      <th>年份</th>
+                      <th>年</th>
                       <th>${escapeHtml(inflowLabels.col1)}</th>
                       <th>${escapeHtml(inflowLabels.col2)}</th>
                       <th>${escapeHtml(inflowLabels.cash)}</th>
-                      <th>年度合计</th>
+                      <th>合计</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1913,27 +1900,28 @@
                       const c1 = getRowCol1(row);
                       const c2 = getRowCol2(row);
                       const rowSum = c1 + c2 + (Number(row.cash) || 0);
+                      const isMob = window.innerWidth <= 560;
+                      const fCell = (v) => !v ? "—" : (isMob ? fmtCompact(v, "HKD").replace("HK$", "") : fmtPlain(v, 0));
                       return `
                         <tr class="matrix-cell" data-edit-yr-inflow="${idx}">
                           <td>${escapeHtml(row.year)}</td>
-                          <td>${c1 ? fmtPlain(c1, 0) : "—"}</td>
-                          <td>${c2 ? fmtPlain(c2, 0) : "—"}</td>
-                          <td>${row.cash ? fmtPlain(row.cash, 0) : "—"}</td>
-                          <td style="font-weight:700;color:var(--emerald);">${fmtPlain(rowSum, 0)}</td>
+                          <td>${fCell(c1)}</td>
+                          <td>${fCell(c2)}</td>
+                          <td>${fCell(row.cash)}</td>
+                          <td style="font-weight:700;color:var(--emerald);">${fCell(rowSum)}</td>
                         </tr>
                       `;
                     }).join("")}
                     <tr class="total-row">
-                      <td>总计 (HKD)</td>
-                      <td>${fmtPlain(state.asset.yearlyInflowSummary.reduce((s, r) => s + getRowCol1(r), 0), 0)}</td>
-                      <td>${fmtPlain(state.asset.yearlyInflowSummary.reduce((s, r) => s + getRowCol2(r), 0), 0)}</td>
-                      <td>${fmtPlain(state.asset.yearlyInflowSummary.reduce((s, r) => s + (Number(r.cash) || 0), 0), 0)}</td>
-                      <td style="color:var(--emerald);">${fmtPlain(totalHistoricalInflowHkd, 0)}</td>
+                      <td>总计</td>
+                      <td>${window.innerWidth <= 560 ? fmtCompact(state.asset.yearlyInflowSummary.reduce((s, r) => s + getRowCol1(r), 0), "HKD").replace("HK$", "") : fmtPlain(state.asset.yearlyInflowSummary.reduce((s, r) => s + getRowCol1(r), 0), 0)}</td>
+                      <td>${window.innerWidth <= 560 ? fmtCompact(state.asset.yearlyInflowSummary.reduce((s, r) => s + getRowCol2(r), 0), "HKD").replace("HK$", "") : fmtPlain(state.asset.yearlyInflowSummary.reduce((s, r) => s + getRowCol2(r), 0), 0)}</td>
+                      <td>${window.innerWidth <= 560 ? fmtCompact(state.asset.yearlyInflowSummary.reduce((s, r) => s + (Number(r.cash) || 0), 0), "HKD").replace("HK$", "") : fmtPlain(state.asset.yearlyInflowSummary.reduce((s, r) => s + (Number(r.cash) || 0), 0), 0)}</td>
+                      <td style="color:var(--emerald);">${window.innerWidth <= 560 ? fmtCompact(totalHistoricalInflowHkd, "HKD").replace("HK$", "") : fmtPlain(totalHistoricalInflowHkd, 0)}</td>
                     </tr>
                   </tbody>
                 </table>
               </div>
-              <div class="form-hint" style="margin-top:6px;">点击任意年份行可编辑该年度来源汇总金额。</div>
             `}
           </div>
         </div>
@@ -2382,35 +2370,35 @@
         <div class="hero-top">
           <div>
             <div class="hero-label">
-              债券总持仓市值 · ${ui.bondAccountFilter === "all" ? "全部账户 (Individual + Joint)" : ui.bondAccountFilter === "individual" ? "Individual 个人账户" : "Joint 联名账户"}
+              债券总市值 · ${ui.bondAccountFilter === "all" ? "全部" : ui.bondAccountFilter === "individual" ? "Individual" : "Joint"}
             </div>
             <div class="hero-value num">${fmtMoney(convertCurrency(activeSummary.mvUsd, "USD", dispCurr), dispCurr, 0)}</div>
             <div class="hero-subline num">
-              <span>面值 $${fmtPlain(activeSummary.unitsK * 1000, 0)} (${activeSummary.unitsK}K)</span>
+              <span>面值 ${activeSummary.unitsK}K</span>
               <span>·</span>
               <span>成本 $${fmtPlain(activeSummary.costUsd, 0)}</span>
               <span class="delta-badge ${activeSummary.pnlUsd >= 0 ? "up" : "down"}">
-                ${activeSummary.pnlUsd >= 0 ? "+" : ""}$${fmtPlain(activeSummary.pnlUsd, 0)} ${activeSummary.ibkrSyncedCount === activeSummary.count && activeSummary.count > 0 ? "IBKR 未实现盈亏" : "市值波动"}
+                ${activeSummary.pnlUsd >= 0 ? "+" : ""}$${fmtPlain(activeSummary.pnlUsd, 0)}
               </span>
             </div>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;">
-            <button class="btn btn-sm" style="background:rgba(251,191,36,0.22);color:#fef3c7;border-color:rgba(251,191,36,0.38);" id="bondSyncIbkrBtn" ${ibkrSyncInFlight ? "disabled" : ""}>${ibkrSyncInFlight ? "同步中..." : "刷新 IBKR"}</button>
-            <button class="btn btn-sm" style="background:rgba(255,255,255,0.16);color:#fff;border-color:rgba(255,255,255,0.22);" id="addBondBtn">+ 新增债券</button>
+            <button class="btn btn-sm" style="background:rgba(251,191,36,0.22);color:#fef3c7;border-color:rgba(251,191,36,0.38);" id="bondSyncIbkrBtn" ${ibkrSyncInFlight ? "disabled" : ""}>${ibkrSyncInFlight ? "同步中" : "同步IBKR"}</button>
+            <button class="btn btn-sm" style="background:rgba(255,255,255,0.16);color:#fff;border-color:rgba(255,255,255,0.22);" id="addBondBtn">+ 债券</button>
           </div>
         </div>
 
         <div class="hero-metrics">
           <div class="hero-metric-item">
-            <div class="hero-metric-label">年化总派息</div>
+            <div class="hero-metric-label">年化派息</div>
             <div class="hero-metric-val num" style="color:#fcd34d;">${fmtMoney(convertCurrency(activeSummary.annualUsd, "USD", dispCurr), dispCurr, 0)}</div>
           </div>
           <div class="hero-metric-item">
-            <div class="hero-metric-label">月均被动利息</div>
+            <div class="hero-metric-label">月均派息</div>
             <div class="hero-metric-val num">${fmtMoney(convertCurrency(activeSummary.annualUsd / 12, "USD", dispCurr), dispCurr, 0)}</div>
           </div>
           <div class="hero-metric-item">
-            <div class="hero-metric-label">派息率 / 加权 YTM</div>
+            <div class="hero-metric-label">派息率 / YTM</div>
             <div class="hero-metric-val num">${activeSummary.currentYield.toFixed(2)}% / ${activeSummary.weightedYtm.toFixed(2)}%</div>
           </div>
         </div>
@@ -2419,30 +2407,30 @@
       <!-- Account Split (Individual vs Joint) -->
       <div class="acct-split-grid">
         <div class="acct-split-card ${ui.bondAccountFilter === "all" ? "active" : ""}" data-bond-filter="all">
-          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
-            <span style="font-size:12px;font-weight:700;color:var(--ink);">全部持仓</span>
-            <span class="tag tag-rating">${sumAll.count} 支</span>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;margin-bottom:4px;">
+            <span style="font-size:11.5px;font-weight:700;color:var(--ink);">全部</span>
+            <span class="tag tag-rating">${sumAll.count}支</span>
           </div>
-          <div class="num" style="font-size:17px;font-weight:800;color:var(--ink);">${fmtMoney(convertCurrency(sumAll.mvUsd, "USD", dispCurr), dispCurr, 0)}</div>
-          <div class="num" style="font-size:11.5px;color:var(--ink-muted);margin-top:2px;">面值 ${sumAll.unitsK}K · 年息 $${fmtPlain(sumAll.annualUsd, 0)}</div>
+          <div class="num split-amt" style="font-size:17px;font-weight:800;color:var(--ink);">${window.innerWidth <= 560 ? fmtCompact(convertCurrency(sumAll.mvUsd, "USD", dispCurr), dispCurr) : fmtMoney(convertCurrency(sumAll.mvUsd, "USD", dispCurr), dispCurr, 0)}</div>
+          <div class="num split-meta" style="font-size:11px;color:var(--ink-muted);margin-top:2px;">年息 $${fmtPlain(sumAll.annualUsd, 0)}</div>
         </div>
 
         <div class="acct-split-card ind ${ui.bondAccountFilter === "individual" ? "active" : ""}" data-bond-filter="individual">
-          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
-            <span style="font-size:12px;font-weight:700;color:#1d4ed8;">Individual 个人</span>
-            <span class="tag tag-individual">${sumInd.count} 支 · ${indPct.toFixed(0)}%</span>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;margin-bottom:4px;">
+            <span style="font-size:11.5px;font-weight:700;color:#1d4ed8;">Individual</span>
+            <span class="tag tag-individual">${indPct.toFixed(0)}%</span>
           </div>
-          <div class="num" style="font-size:17px;font-weight:800;color:var(--ink);">${fmtMoney(convertCurrency(sumInd.mvUsd, "USD", dispCurr), dispCurr, 0)}</div>
-          <div class="num" style="font-size:11.5px;color:var(--ink-muted);margin-top:2px;">面值 ${sumInd.unitsK}K · 年息 $${fmtPlain(sumInd.annualUsd, 0)}</div>
+          <div class="num split-amt" style="font-size:17px;font-weight:800;color:var(--ink);">${window.innerWidth <= 560 ? fmtCompact(convertCurrency(sumInd.mvUsd, "USD", dispCurr), dispCurr) : fmtMoney(convertCurrency(sumInd.mvUsd, "USD", dispCurr), dispCurr, 0)}</div>
+          <div class="num split-meta" style="font-size:11px;color:var(--ink-muted);margin-top:2px;">${sumInd.count}支 · $${fmtPlain(sumInd.annualUsd, 0)}</div>
         </div>
 
         <div class="acct-split-card jnt ${ui.bondAccountFilter === "joint" ? "active" : ""}" data-bond-filter="joint">
-          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
-            <span style="font-size:12px;font-weight:700;color:#b45309;">Joint 联名</span>
-            <span class="tag tag-joint">${sumJnt.count} 支 · ${jntPct.toFixed(0)}%</span>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;margin-bottom:4px;">
+            <span style="font-size:11.5px;font-weight:700;color:#b45309;">Joint</span>
+            <span class="tag tag-joint">${jntPct.toFixed(0)}%</span>
           </div>
-          <div class="num" style="font-size:17px;font-weight:800;color:var(--ink);">${fmtMoney(convertCurrency(sumJnt.mvUsd, "USD", dispCurr), dispCurr, 0)}</div>
-          <div class="num" style="font-size:11.5px;color:var(--ink-muted);margin-top:2px;">面值 ${sumJnt.unitsK}K · 年息 $${fmtPlain(sumJnt.annualUsd, 0)}</div>
+          <div class="num split-amt" style="font-size:17px;font-weight:800;color:var(--ink);">${window.innerWidth <= 560 ? fmtCompact(convertCurrency(sumJnt.mvUsd, "USD", dispCurr), dispCurr) : fmtMoney(convertCurrency(sumJnt.mvUsd, "USD", dispCurr), dispCurr, 0)}</div>
+          <div class="num split-meta" style="font-size:11px;color:var(--ink-muted);margin-top:2px;">${sumJnt.count}支 · $${fmtPlain(sumJnt.annualUsd, 0)}</div>
         </div>
       </div>
 
@@ -2454,14 +2442,14 @@
       ${nextPayout ? `
         <div class="next-payout-banner">
           <div>
-            <div style="font-size:11px;font-weight:700;color:#047857;letter-spacing:0.03em;">下一次预计派息倒计时 · ${nextPayout.diffDays === 0 ? "今天到账" : `${nextPayout.diffDays} 天后`}</div>
-            <div style="font-size:13.5px;font-weight:700;color:#064e3b;margin-top:2px;">
-              ${nextPayout.month}月${nextPayout.day}日 · ${escapeHtml(nextPayout.issuer)} (${escapeHtml(nextPayout.name)})
+            <div style="font-size:11px;font-weight:700;color:#047857;">下次派息 · ${nextPayout.diffDays === 0 ? "今日" : `${nextPayout.diffDays} 天后`}</div>
+            <div style="font-size:13px;font-weight:700;color:#064e3b;margin-top:2px;">
+              ${nextPayout.month}/${nextPayout.day} · ${escapeHtml(nextPayout.issuer)}
             </div>
           </div>
           <div class="num" style="text-align:right;">
-            <div style="font-size:16px;font-weight:800;color:#047857;">+${fmtMoney(convertCurrency(nextPayout.amountUsd, "USD", dispCurr), dispCurr, 2)}</div>
-            <div style="font-size:11px;color:#065f46;">US$${fmtPlain(nextPayout.amountUsd, 2)} · ${nextPayout.account}</div>
+            <div style="font-size:15.5px;font-weight:800;color:#047857;">+${fmtMoney(convertCurrency(nextPayout.amountUsd, "USD", dispCurr), dispCurr, 2)}</div>
+            <div style="font-size:11px;color:#065f46;">US$${fmtPlain(nextPayout.amountUsd, 2)}</div>
           </div>
         </div>
       ` : ""}
@@ -2470,13 +2458,13 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <div class="card-title">每月派息现金流分布 (1月–12月)</div>
-            <div class="card-subtitle">基于当前筛选持仓实时计算 · 全年共计 <strong class="num">${fmtMoney(convertCurrency(activeSummary.annualUsd, "USD", dispCurr), dispCurr, 2)}</strong></div>
+            <div class="card-title">月度派息</div>
+            <div class="card-subtitle">全年 <strong class="num">${fmtMoney(convertCurrency(activeSummary.annualUsd, "USD", dispCurr), dispCurr, 0)}</strong></div>
           </div>
           <div class="seg-control">
-            <button class="seg-btn ${ui.bondSubView === "both" ? "active" : ""}" data-bond-sub="both">总览</button>
-            <button class="seg-btn ${ui.bondSubView === "payouts" ? "active" : ""}" data-bond-sub="payouts">派息日历</button>
-            <button class="seg-btn ${ui.bondSubView === "holdings" ? "active" : ""}" data-bond-sub="holdings">持仓明细</button>
+            <button class="seg-btn ${ui.bondSubView === "both" ? "active" : ""}" data-bond-sub="both">全部</button>
+            <button class="seg-btn ${ui.bondSubView === "payouts" ? "active" : ""}" data-bond-sub="payouts">派息</button>
+            <button class="seg-btn ${ui.bondSubView === "holdings" ? "active" : ""}" data-bond-sub="holdings">持仓</button>
           </div>
         </div>
         <div class="chart-box">
@@ -2489,11 +2477,8 @@
           <!-- Monthly Coupon Schedule List -->
           <div class="card">
             <div class="card-header">
-              <div>
-                <div class="card-title">精确派息日历</div>
-                <div class="card-subtitle">含 USD / HKD / EUR 三币种实收换算</div>
-              </div>
-              <span class="tag tag-joint num">全年 $${fmtPlain(activeSummary.annualUsd, 2)}</span>
+              <div class="card-title">派息日历</div>
+              <span class="tag tag-joint num">$${fmtPlain(activeSummary.annualUsd, 0)}/年</span>
             </div>
 
             <div>
@@ -2508,16 +2493,13 @@
                         <span style="font-weight:700;color:var(--ink);">${m.month}/${ev.day}</span>
                         <span>${escapeHtml(ev.issuer)}</span>
                         <span class="tag ${ev.account === "individual" ? "tag-individual" : "tag-joint"}">${ev.account === "individual" ? "Ind" : "Joint"}</span>
-                        <span class="num" style="color:var(--ink-muted);">$${fmtPlain(ev.amountUsd, 2)}</span>
-                        <span style="font-size:10.5px;color:var(--ink-faint);">到期${ev.maturityYear}</span>
+                        <span class="num" style="color:var(--ink-muted);">$${fmtPlain(ev.amountUsd, 0)}</span>
                       </div>
-                    `).join("") : `<div class="coupon-event-item" style="color:var(--ink-faint);">本月无派息安排</div>`}
+                    `).join("") : `<div class="coupon-event-item" style="color:var(--ink-faint);">无派息</div>`}
                   </div>
                   <div class="ledger-right num">
-                    <div style="font-size:14px;font-weight:700;color:var(--ink);">${fmtMoney(convertCurrency(m.totalUsd, "USD", dispCurr), dispCurr, 0)}</div>
-                    <div style="font-size:10.5px;color:var(--ink-muted);">
-                      $${fmtPlain(m.totalUsd, 0)} · €${fmtPlain(convertCurrency(m.totalUsd, "USD", "EUR"), 0)}
-                    </div>
+                    <div style="font-size:13.5px;font-weight:700;color:var(--ink);">${fmtMoney(convertCurrency(m.totalUsd, "USD", dispCurr), dispCurr, 0)}</div>
+                    <div style="font-size:10.5px;color:var(--ink-muted);">$${fmtPlain(m.totalUsd, 0)}</div>
                   </div>
                 </div>
               `).join("")}
@@ -2529,15 +2511,12 @@
           <!-- Bond Holdings List -->
           <div class="card">
             <div class="card-header">
-              <div>
-                <div class="card-title">债券持仓明细 (${sortedBonds.length} 支)</div>
-                <div class="card-subtitle">点击任意债券编辑持仓、切换 Individual/Joint 或更新市值</div>
-              </div>
+              <div class="card-title">持仓明细 (${sortedBonds.length})</div>
               <select class="form-select" id="bondSortSelect" style="width:auto;padding:5px 10px;font-size:12px;">
-                <option value="account" ${ui.bondSort === "account" ? "selected" : ""}>按账户分组</option>
-                <option value="maturity" ${ui.bondSort === "maturity" ? "selected" : ""}>按到期时间</option>
-                <option value="coupon" ${ui.bondSort === "coupon" ? "selected" : ""}>按年息从高到低</option>
-                <option value="mv" ${ui.bondSort === "mv" ? "selected" : ""}>按当前市值</option>
+                <option value="account" ${ui.bondSort === "account" ? "selected" : ""}>按账户</option>
+                <option value="maturity" ${ui.bondSort === "maturity" ? "selected" : ""}>按到期</option>
+                <option value="coupon" ${ui.bondSort === "coupon" ? "selected" : ""}>按年息</option>
+                <option value="mv" ${ui.bondSort === "mv" ? "selected" : ""}>按市值</option>
               </select>
             </div>
 
@@ -2792,16 +2771,16 @@
     pill.className = "cloud-pill";
     if (info.status === "syncing") {
       pill.classList.add("syncing");
-      txt.textContent = "云端同步中...";
+      txt.textContent = "同步中";
     } else if (info.status === "synced") {
       pill.classList.add("synced");
-      txt.textContent = `已同步 ${info.lastSyncTime ? info.lastSyncTime.slice(0, 5) : ""}`;
+      txt.textContent = "已同步";
     } else if (info.status === "error") {
       pill.classList.add("error");
       txt.textContent = "同步异常";
     } else {
       pill.classList.add("local");
-      txt.textContent = info.configured && info.enabled ? `${CloudEngine.providerLabel(info.provider)}` : "云端储存";
+      txt.textContent = "云端";
     }
   }
 
@@ -3249,7 +3228,7 @@
   function renderHeader() {
     const fx = getFx();
     document.getElementById("fxRateCaption").textContent =
-      `Financial Analysis · USD/HKD ${fx.USDHKD.toFixed(4)}`;
+      `USD/HKD ${fx.USDHKD.toFixed(4)}`;
     document.querySelectorAll(".currency-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.currency === state.settings.displayCurrency);
     });
@@ -3336,6 +3315,18 @@
     window.addEventListener("beforeunload", persistNow);
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden") persistNow();
+    });
+
+    // Re-render responsive compact labels smoothly on orientation/viewport change
+    let resizeTimer = null;
+    let lastWasMob = window.innerWidth <= 560;
+    window.addEventListener("resize", () => {
+      const nowMob = window.innerWidth <= 560;
+      if (nowMob !== lastWasMob) {
+        lastWasMob = nowMob;
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(renderAll, 150);
+      }
     });
 
     // Initial render & restore exact last tab + scroll position
