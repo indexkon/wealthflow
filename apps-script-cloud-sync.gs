@@ -237,14 +237,7 @@ function writeToReadableSheets_(data) {
     });
   }
 
-  // ---- 2. Bond Tab ----
-  if (data.bonds && data.bonds.length) {
-    const bondSh = ss.getSheetByName("Bond");
-    if (bondSh) {
-      syncBondSheet_(bondSh, data.bonds);
-      synced.push("Bond");
-    }
-  }
+  // ---- 2. Bond Tab: Driven directly by IBKR Flex API (cached in _CloudAppState, no longer coupled to Excel Bond sheet) ----
 
   // ---- 3. Asset Tab (Inflows, Yearly Summary, Bond MVs & Holdings) ----
   if (data.asset) {
@@ -590,8 +583,8 @@ function mergeFromReadableSheets_(baseState) {
     // Read dynamic inflow column labels from Asset row 1 (B1, C1, D1)
     if (aVals[0]) {
       data.asset.inflowLabels = {
-        col1: String(aVals[0][1] || "来源 A").trim(),
-        col2: String(aVals[0][2] || "来源 B").trim(),
+        col1: String(aVals[0][1] || "杜蔚青").trim(),
+        col2: String(aVals[0][2] || "张际国").trim(),
         cash: String(aVals[0][3] || "现金").trim()
       };
     }
@@ -634,11 +627,17 @@ function mergeFromReadableSheets_(baseState) {
       }
     }
     if (parsedInflows.length) {
-      data.asset.inflows = parsedInflows.reverse();
+      const dateKey = function (s) {
+        const parts = String(s || "").trim().split(/[^0-9]+/).filter(Boolean).map(Number);
+        return (parts[0] || 0) * 10000 + (parts[1] || 0) * 100 + (parts[2] || 0);
+      };
+      parsedInflows.sort(function (a, b) { return dateKey(b.date) - dateKey(a.date); });
+      data.asset.inflows = parsedInflows;
     }
   }
 
-  if (bondSh) {
+  // Bond tab is now directly driven by IBKR Flex API; only fall back to Sheet Bond tab if IBKR has never synced
+  if (bondSh && !data.ibkrLastReport) {
     const bVals = bondSh.getDataRange().getValues();
     const existingByName = {};
     (data.bonds || []).forEach(function (b) { existingByName[String(b.name).trim()] = b; });
@@ -868,9 +867,19 @@ function syncIbkrFlex_(ibkrToken, ibkrQueryIdsRaw) {
 
       const stmtSections = stmt.getChildren().map(function (el) { return el.getName(); });
       let acctCurrency = "USD";
+      let accountTypeHint = "";
       const acctInfoEl = stmt.getChild("AccountInformation");
-      if (acctInfoEl && acctInfoEl.getAttribute("currency")) {
-        acctCurrency = acctInfoEl.getAttribute("currency").getValue() || "USD";
+      if (acctInfoEl) {
+        if (acctInfoEl.getAttribute("currency")) {
+          acctCurrency = acctInfoEl.getAttribute("currency").getValue() || "USD";
+        }
+        const rawTypeStr = [
+          acctInfoEl.getAttribute("accountType") ? acctInfoEl.getAttribute("accountType").getValue() : "",
+          acctInfoEl.getAttribute("acctAlias") ? acctInfoEl.getAttribute("acctAlias").getValue() : "",
+          acctInfoEl.getAttribute("name") ? acctInfoEl.getAttribute("name").getValue() : ""
+        ].join(" ").toLowerCase();
+        if (rawTypeStr.indexOf("joint") !== -1) accountTypeHint = "joint";
+        else if (rawTypeStr.indexOf("individual") !== -1) accountTypeHint = "individual";
       }
 
       let acctNav = 0;
@@ -950,7 +959,7 @@ function syncIbkrFlex_(ibkrToken, ibkrQueryIdsRaw) {
         }
       }
 
-      // 2. Open Positions (use SUMMARY rows when present to avoid LOT double-counting; apply fxRateToBase)
+      // 2. Open Positions: parse BOTH Summary & Lot rows so Bond page can display every purchase lot (date, units, cost price, cost amount)
       const posParent = stmt.getChild("OpenPositions");
       let posBondSum = 0;
       let posStockSum = 0;
@@ -959,13 +968,9 @@ function syncIbkrFlex_(ibkrToken, ibkrQueryIdsRaw) {
       let posCount = 0;
       if (posParent) {
         const rawPos = posParent.getChildren("OpenPosition");
-        const hasSummary = rawPos.some(function (p) {
-          return p.getAttribute("levelOfDetail") && p.getAttribute("levelOfDetail").getValue() === "SUMMARY";
-        });
-        rawPos.forEach(function (p) {
+        const parsedRows = rawPos.map(function (p) {
           const getAttr = function (k) { return p.getAttribute(k) ? p.getAttribute(k).getValue() : ""; };
-          const lod = getAttr("levelOfDetail");
-          if (hasSummary && lod && lod !== "SUMMARY") return;
+          const lod = getAttr("levelOfDetail").toUpperCase();
           const cat = getAttr("assetCategory");
           const fxRaw = Number(getAttr("fxRateToBase"));
           const fx = (!isNaN(fxRaw) && fxRaw > 0) ? fxRaw : 1;
@@ -974,35 +979,120 @@ function syncIbkrFlex_(ibkrToken, ibkrQueryIdsRaw) {
           const pnlRaw = Number(getAttr("fifoPnlUnrealized"));
           const pnl = isNaN(pnlRaw) ? (mv - cost) : (pnlRaw * fx);
           const accr = (Number(getAttr("accruedInterest")) || 0) * fx;
-          posCount += 1;
-          posAccruedSum += accr;
-          if (cat === "BOND") {
-            totalBondUsd += mv;
-            posBondSum += mv;
-          } else if (cat === "STK" || cat === "ETF") {
-            totalStockUsd += mv;
-            posStockSum += mv;
-          } else {
-            posOtherSum += mv;
-          }
-          allPositions.push({
+          const conid = getAttr("conid");
+          const isin = getAttr("isin");
+          const cusip = getAttr("cusip");
+          const symbol = getAttr("symbol");
+          const groupKey = acctId + "|" + (conid || isin || cusip || symbol || getAttr("description"));
+          return {
+            lod: lod,
+            groupKey: groupKey,
             accountId: acctId,
             assetCategory: cat,
-            symbol: getAttr("symbol"),
+            subCategory: getAttr("subCategory"),
+            conid: conid,
+            symbol: symbol,
             description: getAttr("description"),
-            cusip: getAttr("cusip"),
-            isin: getAttr("isin"),
+            issuer: getAttr("issuer"),
+            issuerCountryCode: getAttr("issuerCountryCode"),
+            cusip: cusip,
+            isin: isin,
+            coupon: Number(getAttr("coupon")) || 0,
+            maturity: getAttr("maturity") || getAttr("expiry") || "",
             expiry: getAttr("expiry") || getAttr("maturity") || "",
+            issueDate: getAttr("issueDate") || "",
+            openDateTime: getAttr("openDateTime") || getAttr("holdingPeriodDateTime") || "",
+            holdingPeriodDateTime: getAttr("holdingPeriodDateTime") || "",
+            percentOfNAV: Number(getAttr("percentOfNAV")) || 0,
             currency: getAttr("currency") || "USD",
             fxRateToBase: fx,
-            quantity: Number(getAttr("position")) || 0,
+            quantity: Number(getAttr("position")) || Number(getAttr("quantity")) || 0,
             markPrice: Number(getAttr("markPrice")) || 0,
             costBasisPrice: Number(getAttr("costBasisPrice")) || 0,
             marketValueUsd: round2(mv),
             costBasisUsd: round2(cost),
             unrealizedPnlUsd: round2(pnl),
             accruedInterestUsd: round2(accr)
+          };
+        });
+
+        const summaryRows = parsedRows.filter(function (r) { return !r.lod || r.lod === "SUMMARY"; });
+        const lotRows = parsedRows.filter(function (r) { return r.lod === "LOT"; });
+
+        // Group LOT rows by security key so each Summary position carries its full purchase lot history
+        const lotsByKey = {};
+        lotRows.forEach(function (lot) {
+          if (!lotsByKey[lot.groupKey]) lotsByKey[lot.groupKey] = [];
+          lotsByKey[lot.groupKey].push({
+            openDateTime: lot.openDateTime || lot.holdingPeriodDateTime || "",
+            holdingPeriodDateTime: lot.holdingPeriodDateTime || "",
+            quantity: Math.abs(lot.quantity),
+            costBasisPrice: round2(lot.costBasisPrice),
+            costBasisMoneyUsd: lot.costBasisUsd,
+            markPrice: round2(lot.markPrice),
+            marketValueUsd: lot.marketValueUsd,
+            unrealizedPnlUsd: lot.unrealizedPnlUsd,
+            accruedInterestUsd: lot.accruedInterestUsd
           });
+        });
+
+        // If user enabled Lots-only (without Summary), aggregate LOT rows into synthetic Summary rows automatically
+        let effectivePositions = summaryRows;
+        if (!effectivePositions.length && lotRows.length) {
+          const aggMap = {};
+          lotRows.forEach(function (r) {
+            if (!aggMap[r.groupKey]) {
+              aggMap[r.groupKey] = JSON.parse(JSON.stringify(r));
+              aggMap[r.groupKey].lod = "SUMMARY";
+              aggMap[r.groupKey].quantity = 0;
+              aggMap[r.groupKey].marketValueUsd = 0;
+              aggMap[r.groupKey].costBasisUsd = 0;
+              aggMap[r.groupKey].unrealizedPnlUsd = 0;
+              aggMap[r.groupKey].accruedInterestUsd = 0;
+              aggMap[r.groupKey].percentOfNAV = 0;
+            }
+            const a = aggMap[r.groupKey];
+            a.quantity += r.quantity;
+            a.marketValueUsd = round2(a.marketValueUsd + r.marketValueUsd);
+            a.costBasisUsd = round2(a.costBasisUsd + r.costBasisUsd);
+            a.unrealizedPnlUsd = round2(a.unrealizedPnlUsd + r.unrealizedPnlUsd);
+            a.accruedInterestUsd = round2(a.accruedInterestUsd + r.accruedInterestUsd);
+            a.percentOfNAV = round2(a.percentOfNAV + r.percentOfNAV);
+            if (!a.openDateTime || (r.openDateTime && r.openDateTime < a.openDateTime)) {
+              a.openDateTime = r.openDateTime;
+            }
+          });
+          effectivePositions = Object.keys(aggMap).map(function (k) {
+            const a = aggMap[k];
+            const absQ = Math.abs(a.quantity);
+            if (absQ > 0) {
+              a.costBasisPrice = a.assetCategory === "BOND"
+                ? round2((a.costBasisUsd / absQ) * 100)
+                : round2(a.costBasisUsd / absQ);
+            }
+            return a;
+          });
+        }
+
+        effectivePositions.forEach(function (pos) {
+          posCount += 1;
+          posAccruedSum += pos.accruedInterestUsd;
+          if (pos.assetCategory === "BOND") {
+            totalBondUsd += pos.marketValueUsd;
+            posBondSum += pos.marketValueUsd;
+          } else if (pos.assetCategory === "STK" || pos.assetCategory === "ETF") {
+            totalStockUsd += pos.marketValueUsd;
+            posStockSum += pos.marketValueUsd;
+          } else {
+            posOtherSum += pos.marketValueUsd;
+          }
+          const matchedLots = (lotsByKey[pos.groupKey] || []).slice().sort(function (a, b) {
+            return String(b.openDateTime || "").localeCompare(String(a.openDateTime || ""));
+          });
+          pos.lots = matchedLots;
+          delete pos.groupKey;
+          delete pos.lod;
+          allPositions.push(pos);
         });
       }
 
@@ -1047,6 +1137,7 @@ function syncIbkrFlex_(ibkrToken, ibkrQueryIdsRaw) {
 
       accountNavs.push({
         accountId: acctId,
+        accountTypeHint: accountTypeHint,
         reportDate: acctReportDate,
         currency: acctCurrency,
         navSource: navSource,

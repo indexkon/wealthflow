@@ -405,6 +405,9 @@
   }
 
   function bondCostUsd(b) {
+    if (b.ibkrCostBasisUsd != null && Number(b.ibkrCostBasisUsd) > 0) {
+      return Number(b.ibkrCostBasisUsd);
+    }
     return (Number(b.unitsK) || 0) * (Number(b.buyPrice) || 0) * 10;
   }
 
@@ -413,6 +416,185 @@
       return Number(b.ibkrPnlUsd);
     }
     return (Number(b.marketValue) || 0) - bondCostUsd(b);
+  }
+
+  const BOND_ISSUER_MAP = {
+    AAPL: { issuer: "苹果", country: "美国", sector: "科技" },
+    JPM: { issuer: "摩根大通", country: "美国", sector: "银行" },
+    BAC: { issuer: "美国银行", country: "美国", sector: "银行" },
+    C: { issuer: "花旗", country: "美国", sector: "银行" },
+    GS: { issuer: "高盛", country: "美国", sector: "投行" },
+    MS: { issuer: "摩根士丹利", country: "美国", sector: "投行" },
+    HSBC: { issuer: "汇丰", country: "英国", sector: "银行" },
+    WFC: { issuer: "富国银行", country: "美国", sector: "银行" },
+    MSFT: { issuer: "微软", country: "美国", sector: "科技" },
+    GOOGL: { issuer: "谷歌", country: "美国", sector: "科技" },
+    GOOG: { issuer: "谷歌", country: "美国", sector: "科技" },
+    AMZN: { issuer: "亚马逊", country: "美国", sector: "科技" },
+    META: { issuer: "Meta", country: "美国", sector: "科技" },
+    NVDA: { issuer: "英伟达", country: "美国", sector: "科技" },
+    ORCL: { issuer: "甲骨文", country: "美国", sector: "科技" },
+    BRK: { issuer: "伯克希尔", country: "美国", sector: "金融" },
+    BLK: { issuer: "贝莱德", country: "美国", sector: "资管" },
+    SCHW: { issuer: "嘉信理财", country: "美国", sector: "金融" },
+    USB: { issuer: "美国合众银行", country: "美国", sector: "银行" },
+    BARC: { issuer: "巴克莱", country: "英国", sector: "银行" },
+    BCS: { issuer: "巴克莱", country: "英国", sector: "银行" },
+    UBS: { issuer: "瑞银", country: "瑞士", sector: "银行" },
+    BNP: { issuer: "法巴银行", country: "法国", sector: "银行" },
+    T: { issuer: "美国国债", country: "美国", sector: "主权债" },
+    UST: { issuer: "美国国债", country: "美国", sector: "主权债" },
+    "US-T": { issuer: "美国国债", country: "美国", sector: "主权债" }
+  };
+
+  function parseIbkrMaturityIso(rawMat, desc) {
+    const clean = String(rawMat || "").replace(/[^0-9]/g, "");
+    if (clean.length === 8) {
+      return `${clean.slice(0, 4)}-${clean.slice(4, 6)}-${clean.slice(6, 8)}`;
+    }
+    const dStr = String(desc || "");
+    const mSlash = dStr.match(/(\d{2})\/(\d{2})\/(\d{2,4})/);
+    if (mSlash) {
+      const mm = mSlash[1];
+      const dd = mSlash[2];
+      const yy = mSlash[3].length === 2 ? `20${mSlash[3]}` : mSlash[3];
+      return `${yy}-${mm}-${dd}`;
+    }
+    const mMonth = dStr.match(/(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s*(\d{1,2})['\s,]+(\d{2,4})/i);
+    if (mMonth) {
+      const mIdx = ["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"].indexOf(mMonth[1].toLowerCase()) + 1;
+      const dd = String(mMonth[2]).padStart(2, "0");
+      const yy = mMonth[3].length === 2 ? `20${mMonth[3]}` : mMonth[3];
+      return `${yy}-${String(mIdx).padStart(2, "0")}-${dd}`;
+    }
+    return "2040-01-01";
+  }
+
+  function parseIbkrCouponPct(rawCoupon, desc) {
+    const cNum = Number(rawCoupon);
+    if (Number.isFinite(cNum) && cNum > 0) {
+      return cNum < 1 ? Math.round(cNum * 100000) / 1000 : Math.round(cNum * 1000) / 1000;
+    }
+    const norm = normalizeIbkrBondText(desc || "");
+    const m = norm.match(/(?:^|\s)(\d{1,2}(?:\.\d+)?)(?:\s|%|$)/);
+    if (m) {
+      const v = Number(m[1]);
+      if (v > 0 && v < 25) return Math.round(v * 1000) / 1000;
+    }
+    return 0;
+  }
+
+  function deriveSemiAnnualSchedule(maturityIso) {
+    const m = parseInt(String(maturityIso || "").slice(5, 7), 10);
+    const d = parseInt(String(maturityIso || "").slice(8, 10), 10);
+    const validM = (m >= 1 && m <= 12) ? m : 6;
+    const otherM = validM > 6 ? validM - 6 : validM + 6;
+    return {
+      payMonths: [Math.min(validM, otherM), Math.max(validM, otherM)],
+      payDay: (d >= 1 && d <= 31) ? d : 15
+    };
+  }
+
+  function formatIbkrDateTime(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "—";
+    const [datePart, timePart] = s.split(/[;,\sT]+/);
+    const digits = (datePart || "").replace(/[^0-9]/g, "");
+    let formattedDate = datePart || s;
+    if (digits.length === 8) {
+      formattedDate = `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`;
+    }
+    if (timePart) {
+      const tDigits = timePart.replace(/[^0-9]/g, "");
+      if (tDigits.length >= 4) {
+        return `${formattedDate} ${tDigits.slice(0, 2)}:${tDigits.slice(2, 4)}`;
+      }
+    }
+    return formattedDate;
+  }
+
+  function formatUnitsK(qRaw) {
+    const q = Math.abs(Number(qRaw) || 0);
+    const k = q >= 1000 ? (q / 1000) : q;
+    return Math.round(k * 1000) / 1000;
+  }
+
+  function parseInflowDateKey(dateStr) {
+    const parts = String(dateStr || "").trim().split(/[^0-9]+/).filter(Boolean).map(Number);
+    const y = parts[0] || 0;
+    const m = parts[1] || 0;
+    const d = parts[2] || 0;
+    return y * 10000 + m * 100 + d;
+  }
+
+  function sortInflowsDesc(list) {
+    if (!Array.isArray(list)) return [];
+    list.sort((a, b) => {
+      const diff = parseInflowDateKey(b.date) - parseInflowDateKey(a.date);
+      if (diff !== 0) return diff;
+      return String(b.id || "").localeCompare(String(a.id || ""));
+    });
+    return list;
+  }
+
+  function buildBondFromIbkrPos(pos, prev, acctType, asOfDate) {
+    const unitsK = formatUnitsK(pos.quantity);
+    const costUsd = Math.round((Number(pos.costBasisUsd) || 0) * 100) / 100;
+    const mvUsd = Math.round((Number(pos.marketValueUsd) || 0) * 100) / 100;
+    const pnlVal = Number.isFinite(Number(pos.unrealizedPnlUsd))
+      ? Math.round(Number(pos.unrealizedPnlUsd) * 100) / 100
+      : Math.round((mvUsd - costUsd) * 100) / 100;
+    const buyPrice = Number(pos.costBasisPrice) > 0
+      ? Math.round(Number(pos.costBasisPrice) * 10000) / 10000
+      : (unitsK > 0 && costUsd > 0 ? Math.round((costUsd / (unitsK * 10)) * 10000) / 10000 : (prev ? prev.buyPrice : 100));
+    const desc = String(pos.description || pos.symbol || "").trim();
+    const ticker = (desc.split(/\s+/)[0] || String(pos.symbol || "").split(/\s+/)[0] || "").toUpperCase();
+    const mapped = BOND_ISSUER_MAP[ticker] || null;
+    const maturity = parseIbkrMaturityIso(pos.maturity || pos.expiry, desc) || (prev && prev.maturity) || "2040-01-01";
+    const parsedCoupon = parseIbkrCouponPct(pos.coupon, desc);
+    const couponRate = parsedCoupon > 0 ? parsedCoupon : (prev ? Number(prev.couponRate) || 0 : 0);
+    const derivedSched = deriveSemiAnnualSchedule(maturity);
+    const lots = (Array.isArray(pos.lots) ? pos.lots : []).map((lot) => ({
+      openDateTime: lot.openDateTime || lot.holdingPeriodDateTime || "",
+      unitsK: formatUnitsK(lot.quantity),
+      costBasisPrice: Math.round((Number(lot.costBasisPrice) || 0) * 10000) / 10000,
+      costBasisMoneyUsd: Math.round((Number(lot.costBasisMoneyUsd) || 0) * 100) / 100,
+      markPrice: Math.round((Number(lot.markPrice) || 0) * 10000) / 10000,
+      marketValueUsd: Math.round((Number(lot.marketValueUsd) || 0) * 100) / 100,
+      unrealizedPnlUsd: Math.round((Number(lot.unrealizedPnlUsd) || 0) * 100) / 100,
+      accruedInterestUsd: Math.round((Number(lot.accruedInterestUsd) || 0) * 100) / 100
+    }));
+
+    return {
+      id: (prev && prev.id) || `ibkr_${pos.accountId || "acct"}_${pos.conid || pos.isin || pos.cusip || Date.now()}`,
+      account: acctType || (prev && prev.account) || "individual",
+      accountId: pos.accountId || (prev && prev.accountId) || "",
+      name: (prev && prev.name) || desc || pos.symbol || "IBKR Bond",
+      ibkrSymbol: pos.symbol || "",
+      ibkrDescription: desc,
+      issuer: (prev && prev.issuer) || (mapped && mapped.issuer) || pos.issuer || ticker || "债券",
+      country: (prev && prev.country) || (mapped && mapped.country) || pos.issuerCountryCode || "美国",
+      sector: (prev && prev.sector) || (mapped && mapped.sector) || pos.subCategory || "公司债",
+      rating: (prev && prev.rating) || "IBKR",
+      couponRate,
+      maturity,
+      unitsK,
+      buyPrice,
+      markPrice: Math.round((Number(pos.markPrice) || 0) * 10000) / 10000,
+      marketValue: mvUsd,
+      ibkrCostBasisUsd: costUsd,
+      ibkrPnlUsd: pnlVal,
+      accruedInterestUsd: Math.round((Number(pos.accruedInterestUsd) || 0) * 100) / 100,
+      percentOfNav: Math.round((Number(pos.percentOfNAV) || 0) * 100) / 100,
+      openDateTime: pos.openDateTime || "",
+      conid: pos.conid || (prev && prev.conid) || "",
+      isin: pos.isin || (prev && prev.isin) || "",
+      cusip: pos.cusip || (prev && prev.cusip) || "",
+      ibkrAsOf: asOfDate || "",
+      payMonths: (prev && Array.isArray(prev.payMonths) && prev.payMonths.length) ? prev.payMonths : derivedSched.payMonths,
+      payDay: (prev && prev.payDay) ? prev.payDay : derivedSched.payDay,
+      lots
+    };
   }
 
   /**
@@ -492,7 +674,68 @@
   // =========================================================================
   // Persistence & Toast
   // =========================================================================
+  function getAssetFlowLinkedTotals() {
+    const cal = getCalendarFlowTarget();
+    let yearKey = cal ? cal.year : (state.flow && state.flow.yearsOrder && state.flow.yearsOrder[0]);
+    let yr = yearKey && state.flow && state.flow.years ? state.flow.years[yearKey] : null;
+    let mIdx = cal ? cal.monthIdx : (yr && yr.months ? yr.months.length - 1 : -1);
+    if (!yr || mIdx < 0 || mIdx >= yr.months.length) {
+      return { yearKey: "", monthLabel: "", bankSumHkd: 0, bankActiveCount: 0, bankList: [], brokerSumHkd: 0, brokerUsd: 0, brokerList: [] };
+    }
+    const monthLabel = yr.months[mIdx] || "";
+    const bankList = [];
+    const brokerList = [];
+    let bankSumHkd = 0;
+    let brokerSumHkd = 0;
+
+    (yr.bankAccounts || []).forEach((a) => {
+      const val = Number((yr.balances && yr.balances[a.id] && yr.balances[a.id][mIdx]) || 0);
+      if (a.category === "broker") {
+        // Exclude IBKR from Stock Portfolio so IBKR Bond Net MV is not double-counted in Asset total
+        if (!isIbkrAccount(a)) {
+          brokerSumHkd += val;
+          if (val !== 0) brokerList.push({ name: a.name, amountHkd: val });
+        }
+      } else {
+        bankSumHkd += val;
+        if (val !== 0) bankList.push({ name: a.name, amountHkd: val });
+      }
+    });
+
+    const round2 = (n) => Math.round(n * 100) / 100;
+    return {
+      yearKey,
+      monthLabel,
+      bankSumHkd: round2(bankSumHkd),
+      bankActiveCount: bankList.length,
+      bankList,
+      brokerSumHkd: round2(brokerSumHkd),
+      brokerUsd: round2(fromHkd(brokerSumHkd, "USD")),
+      brokerList
+    };
+  }
+
+  function syncFlowDerivedAssetHoldings() {
+    if (!state || !state.asset || !Array.isArray(state.asset.holdings)) return;
+    const linked = getAssetFlowLinkedTotals();
+    if (!linked.yearKey) return;
+    const stk = state.asset.holdings.find((h) => h.id === "stock_usd");
+    if (stk) {
+      stk.currency = "USD";
+      stk.amount = linked.brokerUsd;
+      stk.note = `自动联动 Flow (${linked.yearKey} ${linked.monthLabel}) 非IBKR券商合计`;
+    }
+    const liq = state.asset.holdings.find((h) => h.id === "liquid_hkd");
+    if (liq) {
+      liq.currency = "HKD";
+      liq.amount = linked.bankSumHkd;
+      liq.note = `自动联动 Flow (${linked.yearKey} ${linked.monthLabel}) 全部银行结余`;
+    }
+  }
+
   function commitState(toastMsg) {
+    syncFlowDerivedAssetHoldings();
+    if (state.asset && Array.isArray(state.asset.inflows)) sortInflowsDesc(state.asset.inflows);
     CloudEngine.saveLocalData(state);
     CloudEngine.scheduleAutoSync(state);
     renderAll();
@@ -506,17 +749,16 @@
 
   /**
    * Merge remote Google Sheet state while strictly preserving IBKR-direct live values
-   * (Flow IBKR synced month(s), Asset Bond Net MV & Stock USD, Bond live MV & IBKR P&L)
-   * so IBKR & Bond values come directly from IBKR API instead of Google Sheet.
+   * (Full Bond holdings & lots, Flow IBKR synced month(s), IBKR report)
+   * so Bond & IBKR data come directly from IBKR API instead of Google Sheet.
    */
   function applyRemoteStatePreservingIbkr(remote) {
     if (!remote || !remote.flow || !remote.asset || !remote.bonds) return;
     const keepIbkr = isIbkrConfigured() && Boolean(state.ibkrLastReport);
-    const prevBondsByName = {};
-    if (keepIbkr) {
-      (state.bonds || []).forEach((b) => { prevBondsByName[String(b.name || "").trim()] = b; });
-    }
-    const prevStock = keepIbkr ? (state.asset.holdings || []).find((h) => h.id === "stock_usd") : null;
+    const prevIbkrBonds = (keepIbkr && Array.isArray(state.bonds) && state.bonds.some((b) => b.ibkrAsOf))
+      ? structuredClone(state.bonds)
+      : null;
+    const prevAccountTypeMap = state.ibkrAccountTypeMap ? structuredClone(state.ibkrAccountTypeMap) : null;
     const prevReport = keepIbkr ? state.ibkrLastReport : null;
 
     // Snapshot all Flow IBKR cells previously synced directly from IBKR
@@ -540,21 +782,8 @@
     state = remote;
 
     if (keepIbkr) {
-      (state.bonds || []).forEach((b) => {
-        const p = prevBondsByName[String(b.name || "").trim()];
-        if (p && p.ibkrAsOf) {
-          b.marketValue = p.marketValue;
-          if (p.ibkrPnlUsd != null) b.ibkrPnlUsd = p.ibkrPnlUsd;
-          if (p.ibkrCostBasisUsd != null) b.ibkrCostBasisUsd = p.ibkrCostBasisUsd;
-          b.ibkrAsOf = p.ibkrAsOf;
-          if (p.isin) b.isin = p.isin;
-          if (p.cusip) b.cusip = p.cusip;
-        }
-      });
-      if (prevStock && prevStock.amount > 0) {
-        const st = (state.asset.holdings || []).find((h) => h.id === "stock_usd");
-        if (st) st.amount = prevStock.amount;
-      }
+      if (prevIbkrBonds) state.bonds = prevIbkrBonds;
+      if (prevAccountTypeMap) state.ibkrAccountTypeMap = prevAccountTypeMap;
       preservedFlowCells.forEach((cell) => {
         const yObj = state.flow.years && state.flow.years[cell.year];
         const acct = findIbkrAccount(yObj);
@@ -570,6 +799,8 @@
       if (prevReport) state.ibkrLastReport = prevReport;
     }
 
+    if (state.asset && Array.isArray(state.asset.inflows)) sortInflowsDesc(state.asset.inflows);
+    syncFlowDerivedAssetHoldings();
     CloudEngine.saveLocalData(state);
     renderAll();
   }
@@ -578,8 +809,8 @@
 
   /**
    * Direct live linkage to IBKR Flex API:
-   * Updates Bond MV/P&L, Asset Bond Net MV & Stock USD, and Flow IBKR Total NAV directly from IBKR,
-   * and writes the fresh IBKR numbers bidirectionally back to Google Sheet.
+   * Rebuilds Bond portfolio & purchase lots directly from IBKR (no Excel dependency),
+   * updates Flow IBKR Total NAV directly from IBKR, and writes fresh snapshot to cloud.
    */
   async function syncIbkrLive({ silent = false, writeBackToSheet = true, targetYear = null, targetMonthIdx = null } = {}) {
     const cfg = CloudEngine.loadConfig();
@@ -596,29 +827,44 @@
 
     try {
       const res = await CloudEngine.syncIbkrFlex(cfg);
+      const ibkrBondPositions = (res.positions || []).filter((p) => p.assetCategory === "BOND" && (Number(p.marketValueUsd) > 0 || Math.abs(Number(p.quantity) || 0) > 0));
+
+      // Infer & persist IBKR accountId -> individual/joint mapping automatically (zero hardcoded account IDs)
+      state.ibkrAccountTypeMap = state.ibkrAccountTypeMap || {};
+      (res.accountNavs || []).forEach((a) => {
+        if (a.accountId && (a.accountTypeHint === "individual" || a.accountTypeHint === "joint")) {
+          state.ibkrAccountTypeMap[a.accountId] = a.accountTypeHint;
+        }
+      });
+      ibkrBondPositions.forEach((pos) => {
+        if (!pos.accountId || state.ibkrAccountTypeMap[pos.accountId]) return;
+        const hit = matchIbkrBondPos(pos, state.bonds || []);
+        if (hit && (hit.account === "individual" || hit.account === "joint")) {
+          state.ibkrAccountTypeMap[pos.accountId] = hit.account;
+        }
+      });
+
       let matchedBonds = 0;
       let totalBondPnlUsd = 0;
       const unmatched = [];
 
-      (res.positions || []).forEach((pos) => {
-        if (pos.assetCategory !== "BOND") return;
-        const hit = matchIbkrBondPos(pos, state.bonds);
-        const pnlVal = Number.isFinite(Number(pos.unrealizedPnlUsd))
-          ? Number(pos.unrealizedPnlUsd)
-          : (Number(pos.marketValueUsd) - Number(pos.costBasisUsd));
-        totalBondPnlUsd += pnlVal;
-        if (hit && pos.marketValueUsd > 0) {
-          hit.marketValue = Math.round(pos.marketValueUsd * 100) / 100;
-          if (pos.costBasisUsd > 0) hit.ibkrCostBasisUsd = Math.round(pos.costBasisUsd * 100) / 100;
-          if (Number.isFinite(pnlVal)) hit.ibkrPnlUsd = Math.round(pnlVal * 100) / 100;
-          if (pos.isin) hit.isin = pos.isin;
-          if (pos.cusip) hit.cusip = pos.cusip;
-          hit.ibkrAsOf = res.asOfDate || "";
+      if (ibkrBondPositions.length > 0) {
+        const nextBonds = [];
+        const usedPrevIds = new Set();
+
+        ibkrBondPositions.forEach((pos) => {
+          const candidates = (state.bonds || []).filter((b) => !usedPrevIds.has(b.id));
+          const prev = matchIbkrBondPos(pos, candidates) || matchIbkrBondPos(pos, state.bonds || []);
+          if (prev) usedPrevIds.add(prev.id);
+          const acctType = state.ibkrAccountTypeMap[pos.accountId] || (prev && prev.account) || "individual";
+          const built = buildBondFromIbkrPos(pos, prev, acctType, res.asOfDate || "");
+          totalBondPnlUsd += Number(built.ibkrPnlUsd) || 0;
           matchedBonds += 1;
-        } else {
-          unmatched.push(`${pos.symbol || pos.description} ($${fmtPlain(pos.marketValueUsd, 0)})`);
-        }
-      });
+          nextBonds.push(built);
+        });
+
+        state.bonds = nextBonds;
+      }
 
       // Normalize per-account NAV breakdown (auto-convert non-USD account base currencies to USD safely)
       const rawAccountNavs = Array.isArray(res.accountNavs) ? res.accountNavs : [];
@@ -627,6 +873,7 @@
         const toUsdVal = (v) => Math.round(convertCurrency(Number(v) || 0, curr, "USD") * 100) / 100;
         return {
           accountId: a.accountId || "",
+          accountTypeHint: a.accountTypeHint || state.ibkrAccountTypeMap[a.accountId] || "",
           reportDate: a.reportDate || res.asOfDate || "",
           currency: curr,
           navSource: a.navSource || "NAV in Base",
@@ -657,14 +904,8 @@
       const totalDividendUsd = hasPerAcct ? sumAcct("dividendAccrualsUsd") : (Number(res.totalDividendAccrualsUsd) || 0);
       const totalOtherUsd = hasPerAcct ? sumAcct("otherUsd") : (Number(res.totalOtherUsd) || 0);
 
-      // Asset: update Stock USD directly from IBKR
-      if (totalStockUsd > 0) {
-        const stk = state.asset.holdings.find((h) => h.id === "stock_usd");
-        if (stk) {
-          stk.amount = Math.round(totalStockUsd * 100) / 100;
-          stk.note = `IBKR 接口直连 · 截至 ${res.asOfDate || ""}`;
-        }
-      }
+      // Keep Asset Stock Portfolio & Liquid Cash auto-synced from Flow (not overwritten by IBKR 0 stock)
+      syncFlowDerivedAssetHoldings();
 
       // Flow: update target month(s) IBKR balance directly from live IBKR Total NAV
       const effectiveNavUsd = hasPerAcct && sumAcct("navUsd") > 0
@@ -1866,9 +2107,13 @@
     const bondMvHkd = toHkd(totalBondMvUsd, "USD");
     const bondFluctUsd = state.bonds.reduce((s, b) => s + bondEffectivePnlUsd(b), 0);
 
-    const coreOthersHkd = state.asset.holdings
-      .filter((h) => h.group === "core")
+    // Live auto-linked totals from Flow (Stock = non-IBKR brokers sum; Liquid Cash = all banks sum)
+    const flowLinked = getAssetFlowLinkedTotals();
+    const customCoreHkd = state.asset.holdings
+      .filter((h) => h.group === "core" && h.id !== "stock_usd" && h.id !== "liquid_hkd")
       .reduce((s, h) => s + toHkd(h.amount, h.currency), 0);
+    const coreOthersHkd = flowLinked.brokerSumHkd + flowLinked.bankSumHkd + customCoreHkd;
+
     const insuranceHkd = state.asset.holdings
       .filter((h) => h.group === "insurance")
       .reduce((s, h) => s + toHkd(h.amount, h.currency), 0);
@@ -1884,6 +2129,7 @@
       bondCostUsd: totalBondCostUsd,
       bondMvHkd,
       bondFluctUsd,
+      flowLinked,
       coreOthersHkd,
       insuranceHkd,
       babyHkd,
@@ -1926,9 +2172,11 @@
 
   function getInflowLabels() {
     const custom = state.asset && state.asset.inflowLabels;
+    const raw1 = custom && custom.col1 ? String(custom.col1).trim() : "";
+    const raw2 = custom && custom.col2 ? String(custom.col2).trim() : "";
     return {
-      col1: (custom && custom.col1) || "来源 A",
-      col2: (custom && custom.col2) || "来源 B",
+      col1: (!raw1 || raw1 === "来源 A" || raw1 === "来源A") ? "杜蔚青" : raw1,
+      col2: (!raw2 || raw2 === "来源 B" || raw2 === "来源B") ? "张际国" : raw2,
       cash: (custom && custom.cash) || "现金"
     };
   }
@@ -1951,7 +2199,7 @@
     const barW = Math.min(44, step * 0.52);
 
     return `
-      <svg class="chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="历年大额资金流入">
+      <svg class="chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="历年家庭赠予">
         <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="#e2e8f0"/>
         ${summary.map((row, idx) => {
           const total = totals[idx];
@@ -1986,6 +2234,7 @@
     const container = document.getElementById("panel-asset");
     const dispCurr = state.settings.displayCurrency;
     const t = computeAssetTotals();
+    const fl = t.flowLinked;
 
     const segments = [
       { label: "债券组合净值", value: t.bondMvHkd, color: "#1e3a8a" },
@@ -2001,15 +2250,24 @@
       (s, r) => s + getRowCol1(r) + getRowCol2(r) + (Number(r.cash) || 0), 0
     );
 
-    const inflowYears = Array.from(new Set(state.asset.inflows.map((x) => (x.date || "").slice(0, 4)))).sort().reverse();
+    // Always keep 家庭赠予 sorted newest-first chronologically
+    sortInflowsDesc(state.asset.inflows);
+    const inflowYears = Array.from(new Set(state.asset.inflows.map((x) => (x.date || "").slice(0, 4)).filter(Boolean))).sort().reverse();
     const filteredInflows = ui.assetInflowYearFilter === "ALL"
       ? state.asset.inflows
       : state.asset.inflows.filter((x) => (x.date || "").startsWith(ui.assetInflowYearFilter));
     const filteredInflowSumHkd = filteredInflows.reduce((s, x) => s + (Number(x.amountHkd) || 0), 0);
 
-    const coreItems = state.asset.holdings.filter((h) => h.group === "core");
+    const customCoreItems = state.asset.holdings.filter((h) => h.group === "core" && h.id !== "stock_usd" && h.id !== "liquid_hkd");
     const insItems = state.asset.holdings.filter((h) => h.group === "insurance");
     const babyItems = state.asset.holdings.filter((h) => h.group === "baby");
+
+    const brokerDetailText = fl.brokerList.length
+      ? `${fl.yearKey} ${fl.monthLabel} · ${fl.brokerList.map((b) => `${b.name} HK$${fmtPlain(b.amountHkd, 0)}`).join(" + ")}`
+      : `${fl.yearKey} ${fl.monthLabel} · Flow 非IBKR券商自动加总`;
+    const bankDetailText = fl.bankList.length
+      ? `${fl.yearKey} ${fl.monthLabel} · ${fl.bankActiveCount} 家银行余额自动加总`
+      : `${fl.yearKey} ${fl.monthLabel} · Flow 银行余额自动加总`;
 
     container.innerHTML = `
       <!-- Asset Total Scale Hero -->
@@ -2045,7 +2303,7 @@
             </div>
           </div>
           <div class="hero-metric-item">
-            <div class="hero-metric-label">累计流入</div>
+            <div class="hero-metric-label">家庭赠予</div>
             <div class="hero-metric-val num">${fmtMoney(fromHkd(totalHistoricalInflowHkd, dispCurr), dispCurr, 0)}</div>
           </div>
         </div>
@@ -2093,21 +2351,18 @@
           <div class="card">
             <div class="card-header">
               <div class="card-title">资产明细</div>
-              <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                <button class="btn btn-sm btn-ghost" id="assetSyncIbkrBtn" ${ibkrSyncInFlight ? "disabled" : ""}>${ibkrSyncInFlight ? "同步中" : "同步IBKR"}</button>
-                <button class="btn btn-sm btn-ghost" id="syncLiquidFromFlowBtn">同步现金</button>
-              </div>
+              <button class="btn btn-sm btn-ghost" id="assetSyncIbkrBtn" ${ibkrSyncInFlight ? "disabled" : ""}>${ibkrSyncInFlight ? "同步中" : "同步IBKR"}</button>
             </div>
 
             <div class="ledger-list">
-              <!-- Linked Bond Net Value Row -->
+              <!-- Linked Bond Net Value Row (IBKR Direct) -->
               <div class="ledger-row" id="jumpToBondFromAsset" style="background:#eff6ff;border-color:rgba(37,99,235,0.16);">
                 <div class="ledger-left">
                   ${BankIcons.renderHtml("IBKR", "ibkr", "broker")}
                   <div style="min-width:0;">
                     <div class="ledger-name">
                       <span>债券组合 (${state.bonds.length})</span>
-                      <span class="tag tag-ibkr-live">直连</span>
+                      <span class="tag tag-ibkr-live">IBKR直连</span>
                     </div>
                     <div class="ledger-meta num">成本 $${fmtPlain(t.bondCostUsd, 0)} · 盈亏 ${t.bondFluctUsd >= 0 ? "+" : ""}$${fmtPlain(t.bondFluctUsd, 0)}</div>
                   </div>
@@ -2118,7 +2373,43 @@
                 </div>
               </div>
 
-              ${[...coreItems, ...insItems].map((h) => {
+              <!-- Auto-Linked Stock Portfolio (Flow Non-IBKR Brokers Sum) -->
+              <div class="ledger-row" data-jump-flow-asset="broker" style="background:#f8fafc;border-color:rgba(15,23,42,0.08);">
+                <div class="ledger-left">
+                  <div class="acct-avatar broker">股</div>
+                  <div style="min-width:0;">
+                    <div class="ledger-name">
+                      <span>股票组合</span>
+                      <span class="tag tag-flow-live">Flow券商</span>
+                    </div>
+                    <div class="ledger-meta num">${escapeHtml(brokerDetailText)}</div>
+                  </div>
+                </div>
+                <div class="ledger-right">
+                  <div class="ledger-amount num">${fmtMoney(fromHkd(fl.brokerSumHkd, dispCurr), dispCurr, 0)}</div>
+                  <div class="ledger-delta flat num">${dispCurr !== "USD" ? `US$${fmtPlain(fl.brokerUsd, 0)}` : `HK$${fmtPlain(fl.brokerSumHkd, 0)}`}</div>
+                </div>
+              </div>
+
+              <!-- Auto-Linked Liquid Cash (Flow All Banks Sum) -->
+              <div class="ledger-row" data-jump-flow-asset="bank" style="background:#f8fafc;border-color:rgba(15,23,42,0.08);">
+                <div class="ledger-left">
+                  <div class="acct-avatar bank">现</div>
+                  <div style="min-width:0;">
+                    <div class="ledger-name">
+                      <span>流动资金</span>
+                      <span class="tag tag-flow-live">Flow银行</span>
+                    </div>
+                    <div class="ledger-meta num">${escapeHtml(bankDetailText)}</div>
+                  </div>
+                </div>
+                <div class="ledger-right">
+                  <div class="ledger-amount num">${fmtMoney(fromHkd(fl.bankSumHkd, dispCurr), dispCurr, 0)}</div>
+                  <div class="ledger-delta flat num">${dispCurr !== "HKD" ? `HK$${fmtPlain(fl.bankSumHkd, 0)}` : `US$${fmtPlain(fromHkd(fl.bankSumHkd, "USD"), 0)}`}</div>
+                </div>
+              </div>
+
+              ${[...customCoreItems, ...insItems].map((h) => {
                 const hkdVal = toHkd(h.amount, h.currency);
                 return `
                   <div class="ledger-row" data-edit-holding="${h.id}">
@@ -2174,12 +2465,12 @@
           </div>
         </div>
 
-        <!-- Right: Large Capital Inflows -->
+        <!-- Right: Family Gifts (家庭赠予) -->
         <div>
           <div class="card">
             <div class="card-header">
               <div>
-                <div class="card-title">大额流入</div>
+                <div class="card-title">家庭赠予</div>
                 <div class="card-subtitle">累计 ${fmtMoney(fromHkd(totalHistoricalInflowHkd, dispCurr), dispCurr, 0)}</div>
               </div>
               <button class="btn btn-sm btn-primary" id="addInflowBtn">+ 记录</button>
@@ -2216,7 +2507,7 @@
                 ${filteredInflows.map((inf) => `
                   <div class="ledger-row" data-edit-inflow="${inf.id}">
                     <div class="ledger-left">
-                      <div class="acct-avatar inflow">入</div>
+                      <div class="acct-avatar inflow">赠</div>
                       <div style="min-width:0;">
                         <div class="ledger-name">
                           <span>${escapeHtml(inf.source)}</span>
@@ -2284,25 +2575,20 @@
     });
 
     document.getElementById("jumpToBondFromAsset").addEventListener("click", () => switchTab("bond"));
+    container.querySelectorAll("[data-jump-flow-asset]").forEach((el) => {
+      el.addEventListener("click", () => {
+        if (fl.yearKey && state.flow.years[fl.yearKey]) {
+          ui.flowYear = fl.yearKey;
+          const idx = state.flow.years[fl.yearKey].months.indexOf(fl.monthLabel);
+          if (idx >= 0) ui.flowMonthIdx = idx;
+        }
+        switchTab("flow");
+      });
+    });
     document.getElementById("addAssetHoldingBtn").addEventListener("click", () => openHoldingModal(null));
     document.getElementById("addInflowBtn").addEventListener("click", () => openInflowModal(null));
     const assetSyncIbkrBtn = document.getElementById("assetSyncIbkrBtn");
     if (assetSyncIbkrBtn) assetSyncIbkrBtn.addEventListener("click", () => syncIbkrLive({ silent: false, writeBackToSheet: true }));
-
-    document.getElementById("syncLiquidFromFlowBtn").addEventListener("click", () => {
-      const latestYrKey = state.flow.yearsOrder[0];
-      const yr = state.flow.years[latestYrKey];
-      const lastIdx = yr.months.length - 1;
-      const bankOnlyHkd = yr.bankAccounts
-        .filter((a) => a.category === "bank")
-        .reduce((s, a) => s + (Number((yr.balances[a.id] || [])[lastIdx]) || 0), 0);
-      const liq = state.asset.holdings.find((h) => h.id === "liquid_hkd");
-      if (liq) {
-        liq.amount = Math.round(bankOnlyHkd);
-        liq.note = `已同步 ${latestYrKey} ${yr.months[lastIdx]} 全部银行账户结余`;
-        commitState(`流动资金已同步为 HK$${fmtPlain(liq.amount, 0)}`);
-      }
-    });
 
     container.querySelectorAll("[data-edit-holding]").forEach((el) => {
       el.addEventListener("click", () => {
@@ -2423,7 +2709,7 @@
     const normGroup = (inf.group === "zhangjiguo" || inf.group === "col2") ? "col2" : (inf.group === "duweiqing" || inf.group === "col1") ? "col1" : "cash";
 
     openModal({
-      title: isNew ? "记录大额流入" : `编辑流入 · ${inf.date}`,
+      title: isNew ? "记录家庭赠予" : `编辑家庭赠予 · ${inf.date}`,
       bodyHtml: `
         <div class="form-row">
           <div class="form-group">
@@ -2490,7 +2776,7 @@
           document.getElementById("infDelBtn").addEventListener("click", () => {
             state.asset.inflows = state.asset.inflows.filter((x) => x.id !== inf.id);
             closeModal();
-            commitState("已删除该笔流入记录");
+            commitState("已删除该笔家庭赠予记录");
           });
         }
         document.getElementById("infSaveBtn").addEventListener("click", () => {
@@ -2532,8 +2818,9 @@
               }
             }
           }
+          sortInflowsDesc(state.asset.inflows);
           closeModal();
-          commitState(`已记录大额流入 +HK$${fmtPlain(hkdAmount, 0)}`);
+          commitState(`已记录家庭赠予 +HK$${fmtPlain(hkdAmount, 0)}`);
         });
       }
     });
@@ -2544,7 +2831,7 @@
     if (!row) return;
     const labels = getInflowLabels();
     openModal({
-      title: `编辑 ${row.year} 年流入汇总`,
+      title: `编辑 ${row.year} 年家庭赠予汇总`,
       bodyHtml: `
         <div class="form-group">
           <label class="form-label">${escapeHtml(labels.col1)}</label>
@@ -2783,8 +3070,7 @@
             </div>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;">
-            <button class="btn btn-sm" style="background:rgba(251,191,36,0.22);color:#fef3c7;border-color:rgba(251,191,36,0.38);" id="bondSyncIbkrBtn" ${ibkrSyncInFlight ? "disabled" : ""}>${ibkrSyncInFlight ? "同步中" : "同步IBKR"}</button>
-            <button class="btn btn-sm" style="background:rgba(255,255,255,0.16);color:#fff;border-color:rgba(255,255,255,0.22);" id="addBondBtn">+ 债券</button>
+            <button class="btn btn-sm" style="background:rgba(251,191,36,0.22);color:#fef3c7;border-color:rgba(251,191,36,0.38);" id="bondSyncIbkrBtn" ${ibkrSyncInFlight ? "disabled" : ""}>${ibkrSyncInFlight ? "同步中..." : "↻ 同步IBKR"}</button>
           </div>
         </div>
 
@@ -2931,7 +3217,7 @@
                 const ratingClass = b.rating === "AAA" ? "aaa" : "";
 
                 return `
-                  <div class="bond-card" data-edit-bond="${b.id}">
+                  <div class="bond-card" data-view-bond="${b.id}">
                     <div class="bond-card-top">
                       <div>
                         <div class="bond-name">${escapeHtml(b.name)}</div>
@@ -2939,7 +3225,8 @@
                           <span>${escapeHtml(b.issuer)} · ${escapeHtml(b.country)} · ${escapeHtml(b.sector)}</span>
                           <span class="tag tag-rating ${ratingClass}">${escapeHtml(b.rating)}</span>
                           <span class="tag ${b.account === "individual" ? "tag-individual" : "tag-joint"}">${b.account}</span>
-                          ${isIbkrPnl ? `<span class="tag tag-rating" title="IBKR Flex 日终估值 ${escapeHtml(b.ibkrAsOf || "")}">IBKR ${escapeHtml((b.ibkrAsOf || "").slice(4, 8) || "已同步")}</span>` : ""}
+                          ${Array.isArray(b.lots) && b.lots.length ? `<span class="tag tag-flow-live">${b.lots.length}笔买入</span>` : ""}
+                          ${isIbkrPnl ? `<span class="tag tag-rating" title="IBKR Flex 日终估值 ${escapeHtml(b.ibkrAsOf || "")}">IBKR ${escapeHtml(formatIbkrDateShort(b.ibkrAsOf) || "直连")}</span>` : ""}
                         </div>
                       </div>
                       <div class="ledger-right num">
@@ -2952,7 +3239,7 @@
 
                     <div class="bond-metrics num">
                       <div>
-                        <div class="bond-m-label">面值 / 买入价</div>
+                        <div class="bond-m-label">面值 / 成本价</div>
                         <div class="bond-m-val">${b.unitsK}K @ ${Number(b.buyPrice).toFixed(2)}</div>
                       </div>
                       <div>
@@ -3000,177 +3287,184 @@
       });
     }
 
-    document.getElementById("addBondBtn").addEventListener("click", () => openBondModal(null));
     const bondSyncIbkrBtn = document.getElementById("bondSyncIbkrBtn");
     if (bondSyncIbkrBtn) bondSyncIbkrBtn.addEventListener("click", () => syncIbkrLive({ silent: false, writeBackToSheet: true }));
-    container.querySelectorAll("[data-edit-bond]").forEach((el) => {
+    container.querySelectorAll("[data-view-bond]").forEach((el) => {
       el.addEventListener("click", () => {
-        const b = state.bonds.find((x) => x.id === el.dataset.editBond);
-        if (b) openBondModal(b);
+        const b = state.bonds.find((x) => x.id === el.dataset.viewBond);
+        if (b) openBondDetailModal(b);
       });
     });
   }
 
-  // ---- Bond Modal ----
-  function openBondModal(bond) {
-    const isNew = !bond;
-    const b = bond || {
-      id: `b_${Date.now()}`,
-      account: "individual",
-      name: "",
-      issuer: "",
-      country: "美国",
-      sector: "银行",
-      rating: "A1",
-      couponRate: 5.0,
-      maturity: "2040-06-15",
-      unitsK: 100,
-      buyPrice: 100,
-      marketValue: 100000,
-      payMonths: [6, 12],
-      payDay: 15
-    };
+  // ---- Read-Only Bond Detail & IBKR Purchase Lots Modal ----
+  function openBondDetailModal(bond) {
+    const b = bond;
+    if (!b) return;
+    const cost = bondCostUsd(b);
+    const mv = Number(b.marketValue) || 0;
+    const pnl = bondEffectivePnlUsd(b);
+    const pnlPct = cost > 0 ? (pnl / cost) * 100 : 0;
+    const annual = bondAnnualCouponUsd(b);
+    const cy = bondCurrentYieldPct(b);
+    const ytm = calcBondYTM(b);
+    const lots = Array.isArray(b.lots) ? b.lots : [];
+    const accrued = Number(b.accruedInterestUsd) || 0;
+    const markPrice = Number(b.markPrice) || (b.unitsK > 0 ? (mv / (b.unitsK * 10)) : 0);
 
     openModal({
-      title: isNew ? "新增债券持仓" : `编辑债券 · ${b.name}`,
+      title: `${b.name}`,
       wide: true,
       bodyHtml: `
-        <div class="form-row">
-          <div class="form-group">
-            <label class="form-label">产品名称</label>
-            <input type="text" class="form-input" id="bName" value="${escapeHtml(b.name)}" placeholder="例如: JPM Corp 5.299 Jul24'29" />
+        <div class="ibkr-bd-hero num">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span style="font-size:12.5px;font-weight:700;color:#fff;">${escapeHtml(b.issuer)}</span>
+              <span class="tag ${b.account === "individual" ? "tag-individual" : "tag-joint"}">${escapeHtml(b.account)}${b.accountId ? ` · ${escapeHtml(b.accountId)}` : ""}</span>
+              ${b.rating && b.rating !== "IBKR" ? `<span class="tag tag-rating">${escapeHtml(b.rating)}</span>` : ""}
+            </div>
+            <span style="font-size:11px;color:rgba(255,255,255,0.7);">IBKR 直连 · ${escapeHtml(b.ibkrAsOf || "实时")}</span>
           </div>
-          <div class="form-group">
-            <label class="form-label">账户类型 (Individual / Joint)</label>
-            <select class="form-select" id="bAccount">
-              <option value="individual" ${b.account === "individual" ? "selected" : ""}>Individual 个人账户</option>
-              <option value="joint" ${b.account === "joint" ? "selected" : ""}>Joint 联名账户</option>
-            </select>
-          </div>
-        </div>
-        <div class="form-row">
-          <div class="form-group">
-            <label class="form-label">发债公司</label>
-            <input type="text" class="form-input" id="bIssuer" value="${escapeHtml(b.issuer)}" placeholder="例如: 摩根大通" />
-          </div>
-          <div class="form-group">
-            <label class="form-label">评级 / 国家 / 行业</label>
-            <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;">
-              <input type="text" class="form-input" id="bRating" value="${escapeHtml(b.rating)}" placeholder="AA2" />
-              <input type="text" class="form-input" id="bCountry" value="${escapeHtml(b.country)}" placeholder="美国" />
-              <input type="text" class="form-input" id="bSector" value="${escapeHtml(b.sector)}" placeholder="银行" />
+          <div class="ibkr-bd-total-grid">
+            <div class="ibkr-bd-stat">
+              <div class="ibkr-bd-stat-lbl">市值 USD</div>
+              <div class="ibkr-bd-stat-val">$${fmtPlain(mv, 2)}</div>
+            </div>
+            <div class="ibkr-bd-stat">
+              <div class="ibkr-bd-stat-lbl">折合 HKD</div>
+              <div class="ibkr-bd-stat-val">HK$${fmtPlain(toHkd(mv, "USD"), 0)}</div>
+            </div>
+            <div class="ibkr-bd-stat">
+              <div class="ibkr-bd-stat-lbl">IBKR 盈亏</div>
+              <div class="ibkr-bd-stat-val" style="color:${pnl >= 0 ? "#6ee7b7" : "#fda4af"};">${pnl >= 0 ? "+" : ""}$${fmtPlain(pnl, 2)} (${pnlPct >= 0 ? "+" : ""}${pnlPct.toFixed(2)}%)</div>
             </div>
           </div>
         </div>
-        <div class="form-row">
-          <div class="form-group">
-            <label class="form-label">买入单位 (K = 千美元面值)</label>
-            <input type="number" step="1" class="form-input num" id="bUnitsK" value="${b.unitsK}" />
+
+        <div class="ibkr-bd-comp-grid num">
+          <div class="ibkr-bd-comp">
+            <div class="ibkr-bd-comp-lbl">总面值 / 成本价</div>
+            <div class="ibkr-bd-comp-val">${b.unitsK}K @ ${Number(b.buyPrice).toFixed(2)}</div>
           </div>
-          <div class="form-group">
-            <label class="form-label">买入净价 (Price)</label>
-            <input type="number" step="0.0001" class="form-input num" id="bBuyPrice" value="${b.buyPrice}" />
+          <div class="ibkr-bd-comp">
+            <div class="ibkr-bd-comp-lbl">买入总成本</div>
+            <div class="ibkr-bd-comp-val">$${fmtPlain(cost, 2)}</div>
+          </div>
+          <div class="ibkr-bd-comp">
+            <div class="ibkr-bd-comp-lbl">当前净价 / 应计息</div>
+            <div class="ibkr-bd-comp-val">${markPrice ? markPrice.toFixed(2) : "—"} / $${fmtPlain(accrued, 0)}</div>
+          </div>
+          <div class="ibkr-bd-comp">
+            <div class="ibkr-bd-comp-lbl">票息 / 预估 YTM</div>
+            <div class="ibkr-bd-comp-val">${Number(b.couponRate).toFixed(3)}% / ${ytm.toFixed(2)}%</div>
+          </div>
+          <div class="ibkr-bd-comp">
+            <div class="ibkr-bd-comp-lbl">每年派息 (派息率)</div>
+            <div class="ibkr-bd-comp-val" style="color:var(--gold);">$${fmtPlain(annual, 0)} (${cy.toFixed(2)}%)</div>
+          </div>
+          <div class="ibkr-bd-comp">
+            <div class="ibkr-bd-comp-lbl">派息日 / 到期日</div>
+            <div class="ibkr-bd-comp-val">${(b.payMonths || []).join(",")}月${b.payDay || 15}日 · ${escapeHtml(b.maturity || "—")}</div>
           </div>
         </div>
-        <div class="form-row">
-          <div class="form-group">
-            <label class="form-label">票面利息 (%)</label>
-            <input type="number" step="0.001" class="form-input num" id="bCoupon" value="${b.couponRate}" />
+
+        ${(b.isin || b.cusip) ? `
+          <div style="font-size:11px;color:var(--ink-muted);margin:-6px 0 12px;" class="num">
+            ${b.isin ? `ISIN: ${escapeHtml(b.isin)}` : ""}${b.isin && b.cusip ? " · " : ""}${b.cusip ? `CUSIP: ${escapeHtml(b.cusip)}` : ""}
           </div>
-          <div class="form-group">
-            <label class="form-label">当前市值（选币种 · 自动换算三币）</label>
-            <div class="amt-currency-row">
-              <select class="amt-curr-select" id="bMvCurr" aria-label="市值货币">
-                ${currencyOptionsHtml("USD")}
-              </select>
-              <input type="text" class="amt-value-input num" id="bMv" value="${b.marketValue}" />
+        ` : ""}
+
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+          <span style="font-size:12.5px;font-weight:700;color:var(--ink);">历次买入明细${lots.length ? `（共 ${lots.length} 笔）` : ""}</span>
+          <span class="tag tag-ibkr-live">只读 · IBKR直连</span>
+        </div>
+
+        ${lots.length ? `
+          <div class="bond-lot-list num">
+            ${lots.map((lot, idx) => {
+              const lotPnl = Number(lot.unrealizedPnlUsd) || 0;
+              const lotPnlPct = lot.costBasisMoneyUsd > 0 ? (lotPnl / lot.costBasisMoneyUsd) * 100 : 0;
+              return `
+                <div class="bond-lot-card">
+                  <div class="bond-lot-top">
+                    <div style="display:flex;align-items:center;gap:6px;">
+                      <span class="tag tag-rating">#${lots.length - idx}</span>
+                      <strong style="font-size:13px;color:var(--ink);">${escapeHtml(formatIbkrDateTime(lot.openDateTime))}</strong>
+                    </div>
+                    <span class="tag tag-individual">面值 ${lot.unitsK}K</span>
+                  </div>
+                  <div class="bond-lot-grid">
+                    <div>
+                      <div class="bond-lot-cell-lbl">买入金额 (成本)</div>
+                      <div class="bond-lot-cell-val">$${fmtPlain(lot.costBasisMoneyUsd, 2)}</div>
+                    </div>
+                    <div>
+                      <div class="bond-lot-cell-lbl">成本净价</div>
+                      <div class="bond-lot-cell-val">${Number(lot.costBasisPrice).toFixed(3)}</div>
+                    </div>
+                    <div>
+                      <div class="bond-lot-cell-lbl">当前市值</div>
+                      <div class="bond-lot-cell-val">$${fmtPlain(lot.marketValueUsd, 2)}</div>
+                    </div>
+                    <div>
+                      <div class="bond-lot-cell-lbl">该笔盈亏</div>
+                      <div class="bond-lot-cell-val" style="color:${lotPnl >= 0 ? "var(--emerald)" : "var(--rose)"};">
+                        ${lotPnl >= 0 ? "+" : ""}$${fmtPlain(lotPnl, 0)} (${lotPnlPct >= 0 ? "+" : ""}${lotPnlPct.toFixed(1)}%)
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        ` : `
+          <div class="bond-lot-card num" style="margin-bottom:10px;">
+            <div class="bond-lot-top">
+              <strong style="font-size:13px;color:var(--ink);">汇总持仓${b.openDateTime ? ` · 首次建仓 ${escapeHtml(formatIbkrDateTime(b.openDateTime))}` : ""}</strong>
+              <span class="tag tag-individual">面值 ${b.unitsK}K</span>
+            </div>
+            <div class="bond-lot-grid">
+              <div>
+                <div class="bond-lot-cell-lbl">买入总成本</div>
+                <div class="bond-lot-cell-val">$${fmtPlain(cost, 2)}</div>
+              </div>
+              <div>
+                <div class="bond-lot-cell-lbl">平均成本价</div>
+                <div class="bond-lot-cell-val">${Number(b.buyPrice).toFixed(3)}</div>
+              </div>
+              <div>
+                <div class="bond-lot-cell-lbl">当前市值</div>
+                <div class="bond-lot-cell-val">$${fmtPlain(mv, 2)}</div>
+              </div>
+              <div>
+                <div class="bond-lot-cell-lbl">官方盈亏</div>
+                <div class="bond-lot-cell-val" style="color:${pnl >= 0 ? "var(--emerald)" : "var(--rose)"};">${pnl >= 0 ? "+" : ""}$${fmtPlain(pnl, 2)}</div>
+              </div>
             </div>
           </div>
-        </div>
-        <div class="tri-fx-wrap num" id="bMvTriFx" style="margin-top:-6px;margin-bottom:12px;"></div>
-        <div class="form-row">
-          <div class="form-group">
-            <label class="form-label">到期时间 (YYYY-MM-DD)</label>
-            <input type="date" class="form-input num" id="bMaturity" value="${escapeHtml(b.maturity)}" />
+          <div class="ibkr-bd-alert" style="margin-bottom:0;">
+            <strong>开启逐笔买入明细：</strong>当前 IBKR Flex 仅返回了汇总行（Summary）。在 IBKR Client Portal 编辑您的 Flex 查询 → 点开 <strong>Open Positions</strong> → 同时勾选 <strong>Summary</strong> 和 <strong>Lots</strong>（勾选 <code>Open Date/Time</code>、<code>Cost Basis Price</code>、<code>Cost Basis Money</code>），并更新最新 <code>apps-script-cloud-sync.gs</code> 后点下方「同步 IBKR」，即可展示每一笔购买的时间、金额与成本价。
           </div>
-          <div class="form-group">
-            <label class="form-label">派息月份 (逗号分隔) 与 派息日</label>
-            <div style="display:grid;grid-template-columns:2fr 1fr;gap:6px;">
-              <input type="text" class="form-input num" id="bPayMonths" value="${(b.payMonths || []).join(",")}" placeholder="2,8" />
-              <input type="number" min="1" max="31" class="form-input num" id="bPayDay" value="${b.payDay || 15}" placeholder="日" />
-            </div>
-          </div>
-        </div>
-        <div class="calc-preview num" id="bondCalcPreview"></div>
+        `}
       `,
       footerHtml: `
-        ${!isNew ? `<button class="btn btn-danger" id="bDelBtn" style="margin-right:auto;">删除持仓</button>` : ""}
-        <button class="btn btn-ghost" id="bCancelBtn">取消</button>
-        <button class="btn btn-primary" id="bSaveBtn">保存债券</button>
+        <button class="btn btn-ghost" id="bdCloseBtn">关闭</button>
+        <button class="btn btn-primary" id="bdSyncIbkrBtn" ${ibkrSyncInFlight ? "disabled" : ""}>${ibkrSyncInFlight ? "同步中..." : "↻ 同步最新 IBKR"}</button>
       `,
       onMount: () => {
-        const mvEl = document.getElementById("bMv");
-        const mvCurrEl = document.getElementById("bMvCurr");
-        const mvTriEl = document.getElementById("bMvTriFx");
-
-        function refreshPreview() {
-          renderTriCurrencyBar(mvTriEl, mvEl.value, mvCurrEl.value, { compact: true });
-          const tmp = {
-            unitsK: Number(document.getElementById("bUnitsK").value) || 0,
-            buyPrice: Number(document.getElementById("bBuyPrice").value) || 0,
-            couponRate: Number(document.getElementById("bCoupon").value) || 0,
-            maturity: document.getElementById("bMaturity").value || "2040-01-01"
-          };
-          const cost = bondCostUsd(tmp);
-          const ann = bondAnnualCouponUsd(tmp);
-          const ytm = calcBondYTM(tmp);
-          document.getElementById("bondCalcPreview").textContent =
-            `成本 $${fmtPlain(cost, 0)} · 年息 $${fmtPlain(ann, 0)} (≈ HK$${fmtPlain(toHkd(ann, "USD"), 0)} / €${fmtPlain(convertCurrency(ann, "USD", "EUR"), 0)}) · 派息率 ${cost > 0 ? ((ann / cost) * 100).toFixed(2) : "0.00"}% · YTM ${ytm.toFixed(2)}%`;
-        }
-        ["bUnitsK", "bBuyPrice", "bCoupon", "bMaturity", "bMv"].forEach((id) => {
-          document.getElementById(id).addEventListener("input", refreshPreview);
-        });
-        mvCurrEl.addEventListener("change", refreshPreview);
-        refreshPreview();
-
-        document.getElementById("bCancelBtn").addEventListener("click", closeModal);
-        if (!isNew) {
-          document.getElementById("bDelBtn").addEventListener("click", () => {
-            state.bonds = state.bonds.filter((x) => x.id !== b.id);
-            closeModal();
-            commitState(`已删除债券: ${b.name}`);
-          });
-        }
-        document.getElementById("bSaveBtn").addEventListener("click", () => {
-          const name = document.getElementById("bName").value.trim();
-          const issuer = document.getElementById("bIssuer").value.trim();
-          if (!name || !issuer) return showToast("请填写产品名与发债公司", "error");
-          const mvRes = evalAmountExpr(mvEl.value);
-          if (!mvRes.ok) return showToast(mvRes.error, "error");
-          const months = document.getElementById("bPayMonths").value
-            .split(/[,，\s]+/)
-            .map((x) => parseInt(x, 10))
-            .filter((n) => n >= 1 && n <= 12);
-
-          b.name = name;
-          b.account = document.getElementById("bAccount").value;
-          b.issuer = issuer;
-          b.rating = document.getElementById("bRating").value.trim() || "A";
-          b.country = document.getElementById("bCountry").value.trim() || "美国";
-          b.sector = document.getElementById("bSector").value.trim() || "银行";
-          b.unitsK = Number(document.getElementById("bUnitsK").value) || 0;
-          b.buyPrice = Number(document.getElementById("bBuyPrice").value) || 100;
-          b.couponRate = Number(document.getElementById("bCoupon").value) || 0;
-          b.marketValue = Math.round(convertCurrency(mvRes.value, mvCurrEl.value, "USD") * 100) / 100;
-          // If user manually edits MV/cost, clear cached IBKR P&L so formula recalculates cleanly
-          delete b.ibkrPnlUsd;
-          b.maturity = document.getElementById("bMaturity").value || "2040-01-01";
-          b.payMonths = months.length ? months : [6, 12];
-          b.payDay = Math.min(31, Math.max(1, parseInt(document.getElementById("bPayDay").value, 10) || 15));
-
-          if (isNew) state.bonds.push(b);
-          closeModal();
-          commitState(`已保存债券: ${b.name}`);
+        document.getElementById("bdCloseBtn").addEventListener("click", closeModal);
+        document.getElementById("bdSyncIbkrBtn").addEventListener("click", async () => {
+          const btn = document.getElementById("bdSyncIbkrBtn");
+          btn.disabled = true;
+          btn.textContent = "同步中...";
+          await syncIbkrLive({ silent: false, writeBackToSheet: true });
+          const refreshed = state.bonds.find((x) =>
+            (b.isin && x.isin === b.isin && x.accountId === b.accountId) ||
+            (b.conid && x.conid === b.conid && x.accountId === b.accountId) ||
+            x.id === b.id
+          );
+          if (refreshed) openBondDetailModal(refreshed);
+          else closeModal();
         });
       }
     });

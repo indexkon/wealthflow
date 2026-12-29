@@ -1111,6 +1111,61 @@ body.mobile-preview .hide-in-mobile-preview {
   margin-bottom: 12px;
 }
 
+/* Read-only Bond Detail & Purchase Lots Modal */
+.bond-lot-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bond-lot-card {
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 10px 12px;
+}
+
+.bond-lot-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.bond-lot-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.bond-lot-cell-lbl {
+  font-size: 10px;
+  color: var(--ink-muted);
+}
+
+.bond-lot-cell-val {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink);
+  margin-top: 1px;
+}
+
+.tag-flow-live {
+  background: #ecfdf5;
+  color: #047857;
+  border: 1px solid rgba(5, 150, 105, 0.22);
+}
+
+@media (max-width: 560px) {
+  .bond-lot-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 .quick-chips {
   display: flex;
   flex-wrap: wrap;
