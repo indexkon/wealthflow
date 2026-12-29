@@ -71,6 +71,10 @@ function doGet(e) {
     if (!verifyToken_(params.token)) {
       return jsonOut_({ ok: false, error: "Invalid sync token (密钥校验失败)" });
     }
+    // Lightweight fast token verification endpoint for new device unlock & online revocation check
+    if (params.action === "verify") {
+      return jsonOut_({ ok: true, valid: true, serverTime: new Date().toISOString() });
+    }
     const mode = params.mode || "smart"; // smart | from_sheet | state_only
     const baseState = readCloudState_();
     const props = PropertiesService.getDocumentProperties();

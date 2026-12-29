@@ -15,7 +15,7 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <!-- Device Access Token Gate (Required Once Per New Device) -->
+  <!-- Device Access Token Gate (Synced Live With Apps Script SYNC_TOKEN) -->
   <div id="authLockOverlay" class="auth-overlay" style="display:none;">
     <div class="auth-card">
       <div class="auth-logo">
@@ -24,17 +24,33 @@
           <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
         </svg>
       </div>
-      <div class="auth-title">WealthFlow · 私密访问校验</div>
+      <div class="auth-title">WealthFlow · 云端密钥校验</div>
       <div class="auth-subtitle">
-        为保护您的个人财务隐私，每台新设备首次打开需校验访问密钥。<br/>校验通过后将在本设备持久记住，无需重复输入。
+        每台新设备首次打开需联网校验您的 Google Apps Script 密钥（<code>SYNC_TOKEN</code>）。<br/>
+        校验通过后本设备持久记住；日后在 Apps Script 更改密钥后线上自动生效。
       </div>
-      <div class="auth-input-wrap">
-        <input type="password" id="authTokenInput" class="form-input auth-input" placeholder="请输入设备访问密钥 (Token)" autocomplete="current-password" />
-        <button type="button" id="authToggleVis" class="auth-vis-btn">显示</button>
+
+      <div id="authEndpointSummary" style="display:none;align-items:center;justify-content:space-between;gap:8px;padding:8px 11px;border-radius:10px;background:var(--surface-muted);margin-bottom:10px;font-size:12px;color:var(--ink-secondary);">
+        <span>已记住云端 Apps Script 地址</span>
+        <button type="button" id="authEditEndpointBtn" style="border:none;background:none;color:var(--accent);font-weight:700;cursor:pointer;font-size:12px;">修改地址</button>
       </div>
+
+      <div id="authEndpointGroup" style="margin-bottom:10px;text-align:left;">
+        <label class="form-label" for="authEndpointInput">Google Apps Script 云端地址</label>
+        <input type="url" id="authEndpointInput" class="form-input" placeholder="https://script.google.com/macros/s/.../exec" autocomplete="url" />
+      </div>
+
+      <div style="text-align:left;">
+        <label class="form-label" for="authTokenInput">访问密钥（与 Apps Script 的 SYNC_TOKEN 一致）</label>
+        <div class="auth-input-wrap">
+          <input type="password" id="authTokenInput" class="form-input auth-input" placeholder="请输入 SYNC_TOKEN" autocomplete="current-password" />
+          <button type="button" id="authToggleVis" class="auth-vis-btn">显示</button>
+        </div>
+      </div>
+
       <div id="authErrorMsg" class="auth-error"></div>
-      <button type="button" id="authUnlockBtn" class="btn btn-primary auth-submit-btn">验证并解锁本设备</button>
-      <div class="auth-foot">本地哈希校验 · 密钥绝不明文存储或上传</div>
+      <button type="button" id="authUnlockBtn" class="btn btn-primary auth-submit-btn">联网校验并解锁本设备</button>
+      <div class="auth-foot">实时云端校验 · 仓库零硬编码密钥与零隐私数据</div>
     </div>
   </div>
 
@@ -137,10 +153,10 @@
   <!-- Toast Container -->
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="auth.js"></script>
   <script src="icons.js"></script>
   <script src="data.js"></script>
   <script src="cloud.js"></script>
+  <script src="auth.js"></script>
   <script src="app.js"></script>
   <script>
     if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")) {

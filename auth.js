@@ -1,114 +1,127 @@
 /**
- * WealthFlow Device Access Token Gate (Zero-Plaintext Salted Iterative SHA-256)
- * - Works identically on file://, http://localhost, and https://*.github.io (iOS/Android/Desktop).
- * - First visit on any new device requires verifying the access key once.
- * - Subsequent visits on the verified device run directly from local device storage.
+ * WealthFlow Cloud-Synced Device Token Gate (v3)
+ * - Validates the device access token LIVE against your Google Apps Script SYNC_TOKEN.
+ * - Zero hardcoded passwords or hashes in the repository!
+ * - Changing SYNC_TOKEN in Apps Script immediately takes effect online across new & existing devices.
+ * - Once verified on a device, works smoothly on subsequent visits (including offline) until locked or revoked.
  */
 window.WealthAuth = (function () {
-  const AUTH_KEY = "wealthflow_device_auth_v1";
-  const SALT = "wf_2026_salt_9f3c7a1e8b4d2056";
-  const ROUNDS = 20000;
-  const EXPECTED_HASH = "f13390d24f057e1d70070415ba5650e725ad2d4871de6e41e2b6cdc2b92de354";
+  const AUTH_KEY = "wealthflow_device_auth_v2";
 
-  // Standard FIPS 180-4 SHA-256 on Uint8Array -> Uint8Array(32)
-  const K = new Uint32Array([
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
-  ]);
-
-  function sha256Bytes(bytes) {
-    const len = bytes.length;
-    const bitLenHi = Math.floor((len * 8) / 0x100000000);
-    const bitLenLo = (len * 8) >>> 0;
-    const paddedLen = ((len + 9 + 63) >> 6) << 6;
-    const buf = new Uint8Array(paddedLen);
-    buf.set(bytes);
-    buf[len] = 0x80;
-    const view = new DataView(buf.buffer);
-    view.setUint32(paddedLen - 8, bitLenHi, false);
-    view.setUint32(paddedLen - 4, bitLenLo, false);
-
-    let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
-    let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
-    const w = new Uint32Array(64);
-
-    for (let offset = 0; offset < paddedLen; offset += 64) {
-      for (let i = 0; i < 16; i++) w[i] = view.getUint32(offset + i * 4, false);
-      for (let i = 16; i < 64; i++) {
-        const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
-        const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
-        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
-      }
-      let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
-      for (let i = 0; i < 64; i++) {
-        const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
-        const ch = (e & f) ^ (~e & g);
-        const temp1 = (h + S1 + ch + K[i] + w[i]) >>> 0;
-        const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
-        const maj = (a & b) ^ (a & c) ^ (b & c);
-        const temp2 = (S0 + maj) >>> 0;
-        h = g; g = f; f = e; e = (d + temp1) >>> 0;
-        d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
-      }
-      h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
-      h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  function getAuthRecord() {
+    try {
+      const raw = localStorage.getItem(AUTH_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
     }
-
-    const out = new Uint8Array(32);
-    const outView = new DataView(out.buffer);
-    [h0, h1, h2, h3, h4, h5, h6, h7].forEach((v, i) => outView.setUint32(i * 4, v, false));
-    return out;
-  }
-
-  function toHex(bytes) {
-    let hex = "";
-    for (let i = 0; i < bytes.length; i++) {
-      hex += bytes[i].toString(16).padStart(2, "0");
-    }
-    return hex;
-  }
-
-  function deriveHash(passphrase) {
-    const encoder = new TextEncoder();
-    let cur = encoder.encode(`${SALT}:${String(passphrase || "")}`);
-    for (let i = 0; i < ROUNDS; i++) {
-      cur = sha256Bytes(cur);
-    }
-    return toHex(cur);
   }
 
   function isDeviceUnlocked() {
-    try {
-      const raw = localStorage.getItem(AUTH_KEY);
-      if (!raw) return false;
-      const parsed = JSON.parse(raw);
-      return Boolean(parsed && parsed.verifiedHash === EXPECTED_HASH);
-    } catch {
-      return false;
+    const rec = getAuthRecord();
+    if (!rec || !rec.verifiedAt) return false;
+    // Also ensure cloud config still has an endpoint + token matching this device unlock
+    if (window.CloudEngine) {
+      const cfg = window.CloudEngine.loadConfig();
+      if (!cfg.gsEndpoint || !cfg.gsToken) return false;
     }
-  }
-
-  function verifyAndUnlock(passphrase) {
-    const digest = deriveHash(passphrase.trim());
-    if (digest !== EXPECTED_HASH) return false;
-    const record = {
-      verifiedHash: EXPECTED_HASH,
-      deviceId: `dev_${Math.random().toString(36).slice(2, 10)}`,
-      unlockedAt: new Date().toISOString()
-    };
-    localStorage.setItem(AUTH_KEY, JSON.stringify(record));
     return true;
   }
 
-  function lockDevice() {
+  async function verifyOnlineWithAppsScript(endpoint, token) {
+    const cleanUrl = String(endpoint || "").trim();
+    const cleanToken = String(token || "").trim();
+    if (!cleanUrl.startsWith("http")) {
+      return { ok: false, invalidToken: false, error: "请输入有效的 Google Apps Script Web App URL" };
+    }
+    if (!cleanToken) {
+      return { ok: false, invalidToken: false, error: "请输入访问密钥 (SYNC_TOKEN)" };
+    }
+    const sep = cleanUrl.includes("?") ? "&" : "?";
+    // Compatible with both v2 (mode=state_only) and v3 (action=verify) Apps Script deployments
+    const url = `${cleanUrl}${sep}action=verify&mode=state_only&token=${encodeURIComponent(cleanToken)}`;
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 15000);
+    try {
+      const res = await fetch(url, { method: "GET", redirect: "follow", signal: ctrl.signal });
+      const text = await res.text();
+      let json;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        return {
+          ok: false,
+          invalidToken: false,
+          error: "Apps Script 响应异常，请确认链接正确且已部署为「所有人可访问」的 Web 应用"
+        };
+      }
+      if (!res.ok || json.ok === false) {
+        const msg = String(json.error || `HTTP ${res.status}`);
+        const isTokenErr = /token|密钥/i.test(msg);
+        return {
+          ok: false,
+          invalidToken: isTokenErr,
+          error: isTokenErr ? "密钥校验失败：与云端 Apps Script 中的 SYNC_TOKEN 不一致" : msg
+        };
+      }
+      return { ok: true, invalidToken: false };
+    } catch (err) {
+      return {
+        ok: false,
+        invalidToken: false,
+        networkError: true,
+        error: err && err.name === "AbortError" ? "连接云端校验超时，请检查网络" : `网络请求失败: ${err.message || err}`
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function markDeviceUnlocked(endpoint, token) {
+    const record = {
+      mode: "apps_script_sync_token",
+      endpoint: String(endpoint).trim(),
+      deviceId: `dev_${Math.random().toString(36).slice(2, 10)}`,
+      verifiedAt: new Date().toISOString()
+    };
+    localStorage.setItem(AUTH_KEY, JSON.stringify(record));
+
+    if (window.CloudEngine) {
+      window.CloudEngine.saveConfig({
+        provider: "google_sheets",
+        enabled: true,
+        autoSync: true,
+        gsEndpoint: String(endpoint).trim(),
+        gsToken: String(token).trim()
+      });
+    }
+  }
+
+  function lockDevice(reasonMsg) {
     localStorage.removeItem(AUTH_KEY);
+    if (reasonMsg) {
+      try { sessionStorage.setItem("wealthflow_lock_reason", reasonMsg); } catch {}
+    }
     location.reload();
+  }
+
+  /**
+   * Silent online revocation check on boot:
+   * If you updated SYNC_TOKEN in Google Apps Script, already-unlocked devices will
+   * detect the mismatch on next online visit and automatically re-lock to require the new token.
+   * Never locks when offline or on transient network errors.
+   */
+  async function revalidateTokenOnline() {
+    if (!isDeviceUnlocked() || !window.CloudEngine) return { ok: true };
+    const cfg = window.CloudEngine.loadConfig();
+    if (!cfg.gsEndpoint || !cfg.gsToken) return { ok: true };
+    const result = await verifyOnlineWithAppsScript(cfg.gsEndpoint, cfg.gsToken);
+    if (!result.ok && result.invalidToken) {
+      lockDevice("云端 Apps Script 的 SYNC_TOKEN 已变更，请重新输入新密钥完成本设备校验");
+      return { ok: false, revoked: true };
+    }
+    return { ok: true };
   }
 
   function ensureUnlocked(onUnlocked) {
@@ -129,58 +142,106 @@ window.WealthAuth = (function () {
     }
     overlay.style.display = "flex";
 
-    const input = document.getElementById("authTokenInput");
+    const cfg = window.CloudEngine ? window.CloudEngine.loadConfig() : {};
+    const endpointGroup = document.getElementById("authEndpointGroup");
+    const endpointSummary = document.getElementById("authEndpointSummary");
+    const endpointInput = document.getElementById("authEndpointInput");
+    const editEndpointBtn = document.getElementById("authEditEndpointBtn");
+    const tokenInput = document.getElementById("authTokenInput");
     const btn = document.getElementById("authUnlockBtn");
     const err = document.getElementById("authErrorMsg");
     const toggleVis = document.getElementById("authToggleVis");
 
-    if (input) setTimeout(() => input.focus(), 60);
+    // Show reason if device was re-locked due to online SYNC_TOKEN rotation
+    try {
+      const reason = sessionStorage.getItem("wealthflow_lock_reason");
+      if (reason && err) {
+        err.textContent = reason;
+        sessionStorage.removeItem("wealthflow_lock_reason");
+      }
+    } catch {}
 
-    if (toggleVis && input) {
-      toggleVis.addEventListener("click", () => {
-        input.type = input.type === "password" ? "text" : "password";
-        toggleVis.textContent = input.type === "password" ? "显示" : "隐藏";
+    const savedEndpoint = (cfg.gsEndpoint || "").trim();
+    if (endpointInput) endpointInput.value = savedEndpoint;
+
+    if (savedEndpoint && endpointGroup && endpointSummary) {
+      endpointGroup.style.display = "none";
+      endpointSummary.style.display = "flex";
+    } else if (endpointGroup && endpointSummary) {
+      endpointGroup.style.display = "block";
+      endpointSummary.style.display = "none";
+    }
+
+    if (editEndpointBtn && endpointGroup && endpointSummary) {
+      editEndpointBtn.addEventListener("click", () => {
+        endpointGroup.style.display = "block";
+        endpointSummary.style.display = "none";
+        if (endpointInput) endpointInput.focus();
       });
     }
 
-    function attempt() {
-      const val = (input ? input.value : "").trim();
-      if (!val) {
-        if (err) err.textContent = "请输入访问密钥";
+    if (savedEndpoint && tokenInput) setTimeout(() => tokenInput.focus(), 60);
+    else if (endpointInput) setTimeout(() => endpointInput.focus(), 60);
+
+    if (toggleVis && tokenInput) {
+      toggleVis.addEventListener("click", () => {
+        tokenInput.type = tokenInput.type === "password" ? "text" : "password";
+        toggleVis.textContent = tokenInput.type === "password" ? "显示" : "隐藏";
+      });
+    }
+
+    async function attempt() {
+      const ep = (endpointInput ? endpointInput.value : "").trim();
+      const tk = (tokenInput ? tokenInput.value : "").trim();
+      if (!ep) {
+        if (err) err.textContent = "请填写 Google Apps Script Web App 地址";
+        if (endpointGroup) endpointGroup.style.display = "block";
+        if (endpointSummary) endpointSummary.style.display = "none";
+        if (endpointInput) endpointInput.focus();
         return;
       }
+      if (!tk) {
+        if (err) err.textContent = "请输入与 Apps Script 一致的访问密钥 (SYNC_TOKEN)";
+        if (tokenInput) tokenInput.focus();
+        return;
+      }
+
+      if (err) err.textContent = "";
       if (btn) {
         btn.disabled = true;
-        btn.textContent = "校验中...";
+        btn.textContent = "正在联网校验云端密钥...";
       }
-      // Run on next tick so UI updates smoothly during 20,000 SHA-256 rounds
-      setTimeout(() => {
-        const ok = verifyAndUnlock(val);
-        if (ok) {
-          overlay.style.display = "none";
-          if (appShell) appShell.style.visibility = "visible";
-          onUnlocked();
-        } else {
-          if (err) err.textContent = "访问密钥错误，请重新输入";
-          if (btn) {
-            btn.disabled = false;
-            btn.textContent = "验证并解锁本设备";
-          }
-          if (input) {
-            input.focus();
-            input.select();
-          }
+
+      const res = await verifyOnlineWithAppsScript(ep, tk);
+      if (res.ok) {
+        markDeviceUnlocked(ep, tk);
+        overlay.style.display = "none";
+        if (appShell) appShell.style.visibility = "visible";
+        onUnlocked();
+      } else {
+        if (err) err.textContent = res.error || "校验失败";
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "联网校验并解锁本设备";
         }
-      }, 20);
+        if (tokenInput) {
+          tokenInput.focus();
+          tokenInput.select();
+        }
+      }
     }
 
     if (btn) btn.addEventListener("click", attempt);
-    if (input) input.addEventListener("keydown", (e) => { if (e.key === "Enter") attempt(); });
+    if (tokenInput) tokenInput.addEventListener("keydown", (e) => { if (e.key === "Enter") attempt(); });
+    if (endpointInput) endpointInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && tokenInput) tokenInput.focus();
+    });
   }
 
   return {
     isDeviceUnlocked,
-    verifyAndUnlock,
+    verifyOnlineWithAppsScript,
+    revalidateTokenOnline,
     lockDevice,
     ensureUnlocked
   };

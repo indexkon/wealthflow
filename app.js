@@ -3232,8 +3232,10 @@
     // Initial render
     renderAll();
 
-    // Startup sync: 1) pull non-IBKR cloud state, 2) auto-refresh IBKR direct API & write back to Google Sheet
+    // Startup sync: 0) online SYNC_TOKEN revocation check, 1) pull non-IBKR cloud state, 2) auto-refresh IBKR
     (async function initCloudAndIbkrOnBoot() {
+      const authCheck = await WealthAuth.revalidateTokenOnline();
+      if (authCheck && authCheck.revoked) return;
       const cfg = CloudEngine.loadConfig();
       if (cfg.enabled && CloudEngine.isConfigured(cfg)) {
         try {
