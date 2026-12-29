@@ -1,0 +1,7 @@
+# Never commit local personal backups or secret files
+data.local.backup.js
+*.local.*
+.env
+.env.*
+.DS_Store
+Thumbs.db

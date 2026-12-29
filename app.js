@@ -1,0 +1,3258 @@
+(function () {
+  "use strict";
+
+  // =========================================================================
+  // Application State & PWA Install Prompt
+  // =========================================================================
+  let state = CloudEngine.loadLocalData();
+  let deferredPwaPrompt = null;
+
+  window.addEventListener("beforeinstallprompt", (e) => {
+    e.preventDefault();
+    deferredPwaPrompt = e;
+  });
+
+  const ui = {
+    activeTab: "flow", // flow | asset | bond
+    flowYear: state.flow.yearsOrder[0] || "2026",
+    flowMonthIdx: 11, // default Dec for 2026
+    flowChartMode: "cash", // cash | card
+    flowViewMode: "detail", // detail | matrix
+    showAllYearComments: false,
+    assetInflowYearFilter: "ALL",
+    assetInflowView: "log", // log | yearly
+    bondAccountFilter: "all", // all | individual | joint
+    bondSubView: "both", // both | payouts | holdings
+    bondSort: "account", // account | maturity | coupon | mv
+    mobilePreview: false
+  };
+
+  // Ensure initial flowMonthIdx points to the latest month in flowYear
+  function clampFlowMonthIdx() {
+    const yr = state.flow.years[ui.flowYear];
+    if (!yr) {
+      ui.flowYear = state.flow.yearsOrder[0];
+    }
+    const cur = state.flow.years[ui.flowYear];
+    if (cur && ui.flowMonthIdx >= cur.months.length) {
+      ui.flowMonthIdx = Math.max(0, cur.months.length - 1);
+    }
+  }
+  clampFlowMonthIdx();
+
+  // =========================================================================
+  // Math, Currency & Formatting Helpers
+  // =========================================================================
+  function getFx() {
+    return state.fx || { USDHKD: 7.839065, USDEUR: 0.93665, CNHHKD: 1.174276 };
+  }
+
+  function toHkd(amount, fromCurrency) {
+    const v = Number(amount) || 0;
+    const fx = getFx();
+    if (fromCurrency === "HKD") return v;
+    if (fromCurrency === "USD") return v * fx.USDHKD;
+    if (fromCurrency === "EUR") return (v / fx.USDEUR) * fx.USDHKD;
+    if (fromCurrency === "CNH" || fromCurrency === "CNY") return v * fx.CNHHKD;
+    return v;
+  }
+
+  function fromHkd(hkdAmount, toCurrency) {
+    const v = Number(hkdAmount) || 0;
+    const fx = getFx();
+    if (toCurrency === "HKD") return v;
+    if (toCurrency === "USD") return v / fx.USDHKD;
+    if (toCurrency === "EUR") return (v / fx.USDHKD) * fx.USDEUR;
+    return v;
+  }
+
+  function convertCurrency(amount, fromCurr, toCurr) {
+    if (fromCurr === toCurr) return Number(amount) || 0;
+    return fromHkd(toHkd(amount, fromCurr), toCurr);
+  }
+
+  function currencySymbol(curr) {
+    return { HKD: "HK$", USD: "$", EUR: "€", CNH: "¥" }[curr] || "";
+  }
+
+  function fmtMoney(amount, currency = state.settings.displayCurrency, decimals = 0) {
+    const n = Number(amount) || 0;
+    const sign = n < 0 ? "-" : "";
+    const abs = Math.abs(n);
+    const formatted = abs.toLocaleString("en-US", {
+      minimumFractionDigits: decimals,
+      maximumFractionDigits: decimals
+    });
+    return `${sign}${currencySymbol(currency)}${formatted}`;
+  }
+
+  function fmtCompact(amount, currency = state.settings.displayCurrency) {
+    const n = Number(amount) || 0;
+    const sign = n < 0 ? "-" : "";
+    const abs = Math.abs(n);
+    const sym = currencySymbol(currency);
+    if (abs >= 1e6) return `${sign}${sym}${(abs / 1e6).toFixed(2)}M`;
+    if (abs >= 1e4) return `${sign}${sym}${(abs / 1e3).toFixed(1)}K`;
+    return `${sign}${sym}${abs.toLocaleString("en-US", { maximumFractionDigits: 0 })}`;
+  }
+
+  function fmtPlain(amount, decimals = 0) {
+    return (Number(amount) || 0).toLocaleString("en-US", {
+      minimumFractionDigits: decimals,
+      maximumFractionDigits: decimals
+    });
+  }
+
+  function escapeHtml(str) {
+    return String(str == null ? "" : str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  /**
+   * Safe arithmetic expression parser:
+   * - Supports comma-separated auto-sum: "100,200,300" / "100，200" / "11444,1500,5251" -> "100+200+300"
+   * - Supports arithmetic & FX variables: "6704+5150", "(1047913+89253)*USDHKD", "50000*7.8"
+   */
+  function evalAmountExpr(rawInput) {
+    const raw = String(rawInput == null ? "" : rawInput).trim();
+    if (!raw) return { ok: true, value: 0, formula: "" };
+    const fx = getFx();
+    // Convert English/Chinese commas and enumeration commas into '+' for auto-summing
+    let cleaned = raw
+      .replace(/^=/, "")
+      .replace(/[,，、]+/g, "+")
+      .replace(/\s*\+\s*/g, "+")
+      .replace(/\+{2,}/g, "+")
+      .replace(/^\+|\+$/g, "")
+      .trim();
+    if (!cleaned) return { ok: true, value: 0, formula: "" };
+
+    const isFormula = /[+\-*/()]|USDHKD|USDEUR|CNHHKD/i.test(cleaned);
+    let expr = cleaned
+      .replace(/USDHKD/gi, String(fx.USDHKD))
+      .replace(/USDEUR/gi, String(fx.USDEUR))
+      .replace(/CNHHKD/gi, String(fx.CNHHKD));
+
+    if (!/^[0-9+\-*/().\s]+$/.test(expr)) {
+      return { ok: false, error: "仅支持数字、逗号求和与四则运算 (, + - * /)" };
+    }
+    try {
+      const val = Function(`"use strict"; return (${expr});`)();
+      if (typeof val !== "number" || !isFinite(val)) {
+        return { ok: false, error: "计算结果无效" };
+      }
+      return {
+        ok: true,
+        value: Math.round(val * 100) / 100,
+        formula: isFormula ? cleaned : ""
+      };
+    } catch {
+      return { ok: false, error: "表达式语法有误" };
+    }
+  }
+
+  /**
+   * Semi-annual Yield-to-Maturity (matches Excel/Sheets =YIELD(TODAY(), mat, coupon, price, 100, 2))
+   */
+  function calcBondYTM(bond) {
+    const price = Number(bond.buyPrice) || 100;
+    const coupon = (Number(bond.couponRate) || 0) / 100;
+    const now = new Date();
+    const mat = new Date(bond.maturity);
+    const years = Math.max(0.25, (mat - now) / (365.25 * 24 * 3600 * 1000));
+    const n = Math.max(1, Math.round(years * 2));
+    const c = (coupon * 100) / 2;
+
+    let low = 0.0001;
+    let high = 0.30;
+    for (let i = 0; i < 60; i++) {
+      const mid = (low + high) / 2;
+      const r = mid / 2;
+      let pv = 0;
+      for (let t = 1; t <= n; t++) {
+        pv += c / Math.pow(1 + r, t);
+      }
+      pv += 100 / Math.pow(1 + r, n);
+      if (pv > price) low = mid;
+      else high = mid;
+    }
+    return ((low + high) / 2) * 100;
+  }
+
+  function bondCostUsd(b) {
+    return (Number(b.unitsK) || 0) * (Number(b.buyPrice) || 0) * 10;
+  }
+
+  function bondEffectivePnlUsd(b) {
+    if (b.ibkrPnlUsd != null && Number.isFinite(Number(b.ibkrPnlUsd))) {
+      return Number(b.ibkrPnlUsd);
+    }
+    return (Number(b.marketValue) || 0) - bondCostUsd(b);
+  }
+
+  /**
+   * Normalize IBKR bond description (e.g., "C 6 7/8 03/05/38" -> "c 6.875 03/05/38")
+   * and accurately match against portfolio bonds including 1-2 letter tickers (C, GS, MS).
+   */
+  function normalizeIbkrBondText(text) {
+    return String(text || "")
+      .replace(/(\d+)\s+(\d+)\/(\d+)/g, (_, whole, num, den) => {
+        const d = Number(den);
+        if (!d) return `${whole}`;
+        return String(Number(whole) + Number(num) / d);
+      })
+      .toLowerCase();
+  }
+
+  function matchIbkrBondPos(pos, bondsList) {
+    // 1. Exact ISIN / CUSIP match if previously recorded
+    if (pos.isin) {
+      const byIsin = bondsList.find((b) => b.isin && b.isin.toUpperCase() === pos.isin.toUpperCase());
+      if (byIsin) return byIsin;
+    }
+    if (pos.cusip) {
+      const byCusip = bondsList.find((b) => b.cusip && b.cusip.toUpperCase() === pos.cusip.toUpperCase());
+      if (byCusip) return byCusip;
+    }
+
+    const norm = normalizeIbkrBondText(`${pos.symbol || ""} ${pos.description || ""} ${pos.expiry || ""}`);
+    const nums = (norm.match(/\d+(?:\.\d+)?/g) || []).map(Number);
+
+    let best = null;
+    let bestScore = 0;
+
+    bondsList.forEach((b) => {
+      const ticker = (b.name.split(/\s+/)[0] || "").toLowerCase();
+      if (!ticker) return;
+      const tickerRegex = new RegExp(`(^|[^a-z0-9])${ticker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^a-z0-9]|$)`, "i");
+      if (!tickerRegex.test(norm)) return;
+
+      let score = 2; // Issuer ticker matched (works for C, GS, MS, JPM, BAC, AAPL, HSBC)
+      const matYear4 = (b.maturity || "").slice(0, 4);
+      const matYear2 = matYear4.slice(2, 4);
+      if (matYear4 && (norm.includes(matYear4) || new RegExp(`([/'\\-\\s]|20)${matYear2}([^0-9]|$)`).test(norm))) {
+        score += 3;
+      }
+
+      const coupon = Number(b.couponRate) || 0;
+      if (coupon > 0 && nums.some((n) => Math.abs(n - coupon) < 0.02)) {
+        score += 4;
+      }
+
+      // Face value sanity bonus (IBKR reports face value as e.g. 100000 or 100)
+      const q = Math.abs(Number(pos.quantity) || 0);
+      const unitsK = Number(b.unitsK) || 0;
+      if (unitsK > 0 && (Math.abs(q - unitsK * 1000) < 10 || Math.abs(q - unitsK) < 0.5)) {
+        score += 2;
+      }
+
+      if (score >= 5 && score > bestScore) {
+        bestScore = score;
+        best = b;
+      }
+    });
+
+    return best;
+  }
+
+  function bondAnnualCouponUsd(b) {
+    return (Number(b.unitsK) || 0) * 1000 * ((Number(b.couponRate) || 0) / 100);
+  }
+
+  function bondCurrentYieldPct(b) {
+    const cost = bondCostUsd(b);
+    return cost > 0 ? (bondAnnualCouponUsd(b) / cost) * 100 : 0;
+  }
+
+  // =========================================================================
+  // Persistence & Toast
+  // =========================================================================
+  function commitState(toastMsg) {
+    CloudEngine.saveLocalData(state);
+    CloudEngine.scheduleAutoSync(state);
+    renderAll();
+    if (toastMsg) showToast(toastMsg, "success");
+  }
+
+  function isIbkrConfigured() {
+    const cfg = CloudEngine.loadConfig();
+    return Boolean(cfg.gsEndpoint && cfg.ibkrToken && cfg.ibkrQueryIds);
+  }
+
+  /**
+   * Merge remote Google Sheet state while strictly preserving IBKR-direct live values
+   * (Flow latest-month IBKR, Asset Bond Net MV & Stock USD, Bond live MV & IBKR P&L)
+   * so IBKR & Bond values come directly from IBKR API instead of Google Sheet.
+   */
+  function applyRemoteStatePreservingIbkr(remote) {
+    if (!remote || !remote.flow || !remote.asset || !remote.bonds) return;
+    const keepIbkr = isIbkrConfigured() && Boolean(state.ibkrLastReport);
+    const prevBondsByName = {};
+    if (keepIbkr) {
+      (state.bonds || []).forEach((b) => { prevBondsByName[String(b.name || "").trim()] = b; });
+    }
+    const prevStock = keepIbkr ? (state.asset.holdings || []).find((h) => h.id === "stock_usd") : null;
+    const prevYrKey = state.flow.yearsOrder && state.flow.yearsOrder[0];
+    const prevYr = prevYrKey ? state.flow.years[prevYrKey] : null;
+    const prevIbkrIdx = prevYr ? prevYr.months.length - 1 : -1;
+    const prevIbkrVal = (keepIbkr && prevYr && prevYr.balances && prevYr.balances.ibkr && prevIbkrIdx >= 0)
+      ? prevYr.balances.ibkr[prevIbkrIdx]
+      : null;
+    const prevIbkrFormula = (keepIbkr && prevYr && prevYr.balanceFormulas && prevIbkrIdx >= 0)
+      ? prevYr.balanceFormulas[`ibkr:${prevIbkrIdx}`]
+      : null;
+    const prevReport = keepIbkr ? state.ibkrLastReport : null;
+
+    state = remote;
+
+    if (keepIbkr) {
+      (state.bonds || []).forEach((b) => {
+        const p = prevBondsByName[String(b.name || "").trim()];
+        if (p && p.ibkrAsOf) {
+          b.marketValue = p.marketValue;
+          if (p.ibkrPnlUsd != null) b.ibkrPnlUsd = p.ibkrPnlUsd;
+          if (p.ibkrCostBasisUsd != null) b.ibkrCostBasisUsd = p.ibkrCostBasisUsd;
+          b.ibkrAsOf = p.ibkrAsOf;
+          if (p.isin) b.isin = p.isin;
+          if (p.cusip) b.cusip = p.cusip;
+        }
+      });
+      if (prevStock && prevStock.amount > 0) {
+        const st = (state.asset.holdings || []).find((h) => h.id === "stock_usd");
+        if (st) st.amount = prevStock.amount;
+      }
+      if (prevIbkrVal != null && prevYrKey && state.flow.years[prevYrKey] && state.flow.years[prevYrKey].balances && state.flow.years[prevYrKey].balances.ibkr) {
+        const yObj = state.flow.years[prevYrKey];
+        const lIdx = yObj.months.length - 1;
+        if (lIdx >= 0) {
+          yObj.balances.ibkr[lIdx] = prevIbkrVal;
+          if (prevIbkrFormula) {
+            yObj.balanceFormulas = yObj.balanceFormulas || {};
+            yObj.balanceFormulas[`ibkr:${lIdx}`] = prevIbkrFormula;
+          }
+        }
+      }
+      if (prevReport) state.ibkrLastReport = prevReport;
+    }
+
+    CloudEngine.saveLocalData(state);
+    renderAll();
+  }
+
+  let ibkrSyncInFlight = false;
+
+  /**
+   * Direct live linkage to IBKR Flex API:
+   * Updates Bond MV/P&L, Asset Bond Net MV & Stock USD, and Flow latest-month IBKR balance directly from IBKR,
+   * and writes the fresh IBKR numbers bidirectionally back to Google Sheet.
+   */
+  async function syncIbkrLive({ silent = false, writeBackToSheet = true } = {}) {
+    const cfg = CloudEngine.loadConfig();
+    if (!cfg.gsEndpoint || !cfg.ibkrToken || !cfg.ibkrQueryIds) {
+      if (!silent) {
+        showToast("请先在「云端储存 → IBKR 持仓同步」填写 IBKR Flex Token 与 Query ID", "error");
+        openCloudModal();
+      }
+      return null;
+    }
+    if (ibkrSyncInFlight) return null;
+    ibkrSyncInFlight = true;
+    renderAll();
+
+    try {
+      const res = await CloudEngine.syncIbkrFlex(cfg);
+      let matchedBonds = 0;
+      let totalBondPnlUsd = 0;
+      const unmatched = [];
+
+      (res.positions || []).forEach((pos) => {
+        if (pos.assetCategory !== "BOND") return;
+        const hit = matchIbkrBondPos(pos, state.bonds);
+        const pnlVal = Number.isFinite(Number(pos.unrealizedPnlUsd))
+          ? Number(pos.unrealizedPnlUsd)
+          : (Number(pos.marketValueUsd) - Number(pos.costBasisUsd));
+        totalBondPnlUsd += pnlVal;
+        if (hit && pos.marketValueUsd > 0) {
+          hit.marketValue = Math.round(pos.marketValueUsd * 100) / 100;
+          if (pos.costBasisUsd > 0) hit.ibkrCostBasisUsd = Math.round(pos.costBasisUsd * 100) / 100;
+          if (Number.isFinite(pnlVal)) hit.ibkrPnlUsd = Math.round(pnlVal * 100) / 100;
+          if (pos.isin) hit.isin = pos.isin;
+          if (pos.cusip) hit.cusip = pos.cusip;
+          hit.ibkrAsOf = res.asOfDate || "";
+          matchedBonds += 1;
+        } else {
+          unmatched.push(`${pos.symbol || pos.description} ($${fmtPlain(pos.marketValueUsd, 0)})`);
+        }
+      });
+
+      // Asset: update Stock USD directly from IBKR
+      if (res.totalStockUsd > 0) {
+        const stk = state.asset.holdings.find((h) => h.id === "stock_usd");
+        if (stk) {
+          stk.amount = Math.round(res.totalStockUsd * 100) / 100;
+          stk.note = `IBKR 接口直连 · 截至 ${res.asOfDate || ""}`;
+        }
+      }
+
+      // Flow: update latest month's IBKR balance directly from IBKR NAV (or Bond+Stock+Cash fallback)
+      const effectiveNavUsd = Number(res.totalNavUsd) > 0
+        ? Number(res.totalNavUsd)
+        : ((Number(res.totalBondUsd) || 0) + (Number(res.totalStockUsd) || 0) + (Number(res.totalCashUsd) || 0));
+
+      if (effectiveNavUsd > 0) {
+        const latestYr = state.flow.years[state.flow.yearsOrder[0]];
+        if (latestYr && latestYr.balances && latestYr.balances.ibkr) {
+          const lastM = latestYr.months.length - 1;
+          const roundedNav = Math.round(effectiveNavUsd * 100) / 100;
+          latestYr.balances.ibkr[lastM] = Math.round(roundedNav * getFx().USDHKD * 100) / 100;
+          latestYr.balanceFormulas = latestYr.balanceFormulas || {};
+          latestYr.balanceFormulas[`ibkr:${lastM}`] = `${roundedNav}*USDHKD`;
+        }
+      }
+
+      state.ibkrLastReport = {
+        asOfDate: res.asOfDate || new Date().toISOString().slice(0, 10),
+        syncedAt: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+        accounts: res.accounts || [],
+        matchedCount: matchedBonds,
+        totalBondUsd: res.totalBondUsd || 0,
+        totalBondPnlUsd: Math.round(totalBondPnlUsd * 100) / 100,
+        totalNavUsd: Math.round(effectiveNavUsd * 100) / 100,
+        unmatched
+      };
+
+      CloudEngine.saveLocalData(state);
+      renderAll();
+
+      // Bidirectionally write fresh IBKR data back to Google Sheet
+      if (writeBackToSheet && cfg.enabled && CloudEngine.isConfigured(cfg)) {
+        try {
+          await CloudEngine.pushToCloud(state, cfg);
+          if (!silent) showToast(`IBKR 实时同步成功 (${matchedBonds} 支债) 并已双向写回 Google Sheet`, "success");
+        } catch (writeErr) {
+          if (!silent) showToast(`IBKR 已更新，但写回 Google Sheet 失败: ${writeErr.message}`, "error");
+        }
+      } else if (!silent) {
+        showToast(`IBKR 实时同步完成：匹配 ${matchedBonds} 支债 · NAV $${fmtPlain(effectiveNavUsd, 0)}`, "success");
+      }
+      return res;
+    } catch (err) {
+      if (!silent) showToast(`IBKR 同步失败: ${err.message}`, "error");
+      return null;
+    } finally {
+      ibkrSyncInFlight = false;
+      renderAll();
+    }
+  }
+
+  function showToast(msg, type = "") {
+    const wrap = document.getElementById("toastContainer");
+    const el = document.createElement("div");
+    el.className = `toast ${type}`;
+    el.textContent = msg;
+    wrap.appendChild(el);
+    setTimeout(() => {
+      el.style.opacity = "0";
+      el.style.transition = "opacity 0.25s ease";
+      setTimeout(() => el.remove(), 260);
+    }, 2400);
+  }
+
+  // =========================================================================
+  // Universal Modal Helpers
+  // =========================================================================
+  const modalBackdrop = document.getElementById("modalBackdrop");
+  const modalCard = document.getElementById("modalCard");
+  const modalTitle = document.getElementById("modalTitle");
+  const modalBody = document.getElementById("modalBody");
+  const modalFooter = document.getElementById("modalFooter");
+
+  function openModal({ title, bodyHtml, footerHtml, wide = false, onMount }) {
+    modalTitle.textContent = title;
+    modalBody.innerHTML = bodyHtml;
+    modalFooter.innerHTML = footerHtml || "";
+    modalCard.classList.toggle("wide", wide);
+    modalBackdrop.classList.add("open");
+    if (onMount) onMount();
+  }
+
+  function closeModal() {
+    modalBackdrop.classList.remove("open");
+  }
+
+  document.getElementById("modalCloseBtn").addEventListener("click", closeModal);
+  modalBackdrop.addEventListener("click", (e) => {
+    if (e.target === modalBackdrop) closeModal();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && modalBackdrop.classList.contains("open")) closeModal();
+  });
+
+  // =========================================================================
+  // MODULE 1: FLOW RENDERER & ACTIONS
+  // =========================================================================
+  function getFlowMonthCashTotal(yrObj, mIdx) {
+    return yrObj.bankAccounts.reduce((sum, acct) => {
+      const arr = yrObj.balances[acct.id] || [];
+      return sum + (Number(arr[mIdx]) || 0);
+    }, 0);
+  }
+
+  function getFlowMonthCardTotal(yrObj, mIdx) {
+    return yrObj.creditCards.reduce((sum, cc) => {
+      const arr = yrObj.cardBills[cc.id] || [];
+      return sum + (Number(arr[mIdx]) || 0);
+    }, 0);
+  }
+
+  function buildFlowChartSvg(yrObj, mode, selectedIdx, dispCurr) {
+    const months = yrObj.months;
+    const values = months.map((_, i) => {
+      const rawHkd = mode === "cash" ? getFlowMonthCashTotal(yrObj, i) : getFlowMonthCardTotal(yrObj, i);
+      return fromHkd(rawHkd, dispCurr);
+    });
+    const maxVal = Math.max(...values, 1);
+    const minVal = mode === "cash" ? Math.min(...values.filter((v) => v > 0), 0) : 0;
+
+    const W = 720;
+    const H = 190;
+    const padL = 16;
+    const padR = 16;
+    const padT = 26;
+    const padB = 34;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const step = months.length > 0 ? plotW / months.length : plotW;
+
+    if (mode === "cash") {
+      const range = Math.max(maxVal - minVal * 0.85, 1);
+      const base = minVal * 0.85;
+      const pts = values.map((v, i) => {
+        const x = padL + step * i + step / 2;
+        const y = padT + plotH - ((v - base) / range) * plotH;
+        return { x, y, v, i };
+      });
+      const linePath = pts.map((p, idx) => `${idx === 0 ? "M" : "L"} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(" ");
+      const areaPath = pts.length
+        ? `${linePath} L ${pts[pts.length - 1].x.toFixed(1)} ${(padT + plotH).toFixed(1)} L ${pts[0].x.toFixed(1)} ${(padT + plotH).toFixed(1)} Z`
+        : "";
+
+      return `
+        <svg class="chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="月度现金结余趋势">
+          <defs>
+            <linearGradient id="cashAreaGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#2563eb" stop-opacity="0.24"/>
+              <stop offset="100%" stop-color="#2563eb" stop-opacity="0.01"/>
+            </linearGradient>
+          </defs>
+          <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="#e2e8f0" stroke-width="1"/>
+          <line x1="${padL}" y1="${padT + plotH / 2}" x2="${W - padR}" y2="${padT + plotH / 2}" stroke="#f1f5f9" stroke-dasharray="4 4"/>
+          ${areaPath ? `<path d="${areaPath}" fill="url(#cashAreaGrad)"/>` : ""}
+          ${linePath ? `<path d="${linePath}" fill="none" stroke="#1d4ed8" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>` : ""}
+          ${pts.map((p) => {
+            const isSel = p.i === selectedIdx;
+            const hasCmt = Boolean((yrObj.comments[p.i] || "").trim());
+            return `
+              <g class="chart-bar-group" data-select-month="${p.i}">
+                <rect x="${(p.x - step / 2).toFixed(1)}" y="${padT}" width="${step.toFixed(1)}" height="${plotH + padB}" fill="transparent"/>
+                ${isSel ? `<line x1="${p.x.toFixed(1)}" y1="${p.y.toFixed(1)}" x2="${p.x.toFixed(1)}" y2="${padT + plotH}" stroke="#2563eb" stroke-dasharray="3 3" stroke-opacity="0.5"/>` : ""}
+                <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${isSel ? 6 : 4}" fill="${isSel ? "#0f172a" : "#ffffff"}" stroke="${isSel ? "#2563eb" : "#1d4ed8"}" stroke-width="${isSel ? 3 : 2.2}"/>
+                ${isSel ? `<text x="${p.x.toFixed(1)}" y="${Math.max(14, p.y - 11).toFixed(1)}" text-anchor="middle" font-size="11" font-weight="700" fill="#0f172a">${fmtCompact(p.v, dispCurr)}</text>` : ""}
+                <text x="${p.x.toFixed(1)}" y="${H - 12}" text-anchor="middle" font-size="11" font-weight="${isSel ? "700" : "500"}" fill="${isSel ? "#0f172a" : "#64748b"}">${escapeHtml(months[p.i])}</text>
+                ${hasCmt ? `<circle cx="${(p.x + 14).toFixed(1)}" cy="${H - 16}" r="2.6" fill="#d97706"/>` : ""}
+              </g>
+            `;
+          }).join("")}
+        </svg>
+      `;
+    } else {
+      const avg = values.reduce((a, b) => a + b, 0) / Math.max(1, values.length);
+      const avgY = padT + plotH - (avg / maxVal) * plotH;
+      const barW = Math.min(32, Math.max(14, step * 0.56));
+      return `
+        <svg class="chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="月度信用卡账单">
+          <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="#e2e8f0" stroke-width="1"/>
+          <line x1="${padL}" y1="${avgY.toFixed(1)}" x2="${W - padR}" y2="${avgY.toFixed(1)}" stroke="#f43f5e" stroke-dasharray="4 4" stroke-opacity="0.5"/>
+          <text x="${W - padR}" y="12" text-anchor="end" font-size="10.5" font-weight="600" fill="#e11d48">虚线月均 ${fmtCompact(avg, dispCurr)}</text>
+          ${values.map((v, i) => {
+            const isSel = i === selectedIdx;
+            const h = Math.max(2, (v / maxVal) * plotH);
+            const x = padL + step * i + (step - barW) / 2;
+            const y = padT + plotH - h;
+            const hasCmt = Boolean((yrObj.comments[i] || "").trim());
+            return `
+              <g class="chart-bar-group" data-select-month="${i}">
+                <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="6" fill="${isSel ? "#be123c" : "#fda4af"}"/>
+                <text x="${(x + barW / 2).toFixed(1)}" y="${Math.max(13, y - 5).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="${isSel ? "700" : "500"}" fill="${isSel ? "#9f1239" : "#64748b"}">${v > 0 ? fmtCompact(v, dispCurr).replace(/^[^0-9-]+/, "") : ""}</text>
+                <text x="${(x + barW / 2).toFixed(1)}" y="${H - 12}" text-anchor="middle" font-size="11" font-weight="${isSel ? "700" : "500"}" fill="${isSel ? "#0f172a" : "#64748b"}">${escapeHtml(months[i])}</text>
+                ${hasCmt ? `<circle cx="${(x + barW / 2 + 14).toFixed(1)}" cy="${H - 16}" r="2.6" fill="#d97706"/>` : ""}
+              </g>
+            `;
+          }).join("")}
+        </svg>
+      `;
+    }
+  }
+
+  function renderFlow() {
+    clampFlowMonthIdx();
+    const container = document.getElementById("panel-flow");
+    const dispCurr = state.settings.displayCurrency;
+    const yrKey = ui.flowYear;
+    const yr = state.flow.years[yrKey];
+    const mIdx = ui.flowMonthIdx;
+    const monthLabel = yr.months[mIdx] || "";
+
+    const curCashHkd = getFlowMonthCashTotal(yr, mIdx);
+    const prevCashHkd = mIdx > 0 ? getFlowMonthCashTotal(yr, mIdx - 1) : null;
+    const cashDiffHkd = prevCashHkd !== null ? curCashHkd - prevCashHkd : null;
+    const cashDiffPct = prevCashHkd && prevCashHkd > 0 ? (cashDiffHkd / prevCashHkd) * 100 : null;
+
+    const curCardHkd = getFlowMonthCardTotal(yr, mIdx);
+    const prevCardHkd = mIdx > 0 ? getFlowMonthCardTotal(yr, mIdx - 1) : null;
+    const cardDiffHkd = prevCardHkd !== null ? curCardHkd - prevCardHkd : null;
+
+    const yearTotalCardHkd = yr.months.reduce((s, _, i) => s + getFlowMonthCardTotal(yr, i), 0);
+    const activeAccountsCount = yr.bankAccounts.filter((a) => (Number((yr.balances[a.id] || [])[mIdx]) || 0) > 0).length;
+    const currentComment = (yr.comments[mIdx] || "").trim();
+
+    const commentsSummary = yr.months
+      .map((m, idx) => ({ m, idx, text: (yr.comments[idx] || "").trim() }))
+      .filter((x) => x.text);
+
+    const hideZero = Boolean(state.settings.hideZeroFlowAccounts);
+    const visibleBankAccts = yr.bankAccounts.filter((a) => !hideZero || (Number((yr.balances[a.id] || [])[mIdx]) || 0) !== 0);
+    // Display newest month on the far left (while keeping chronological indices internally for MoM & trend chart)
+    const monthsNewestFirst = yr.months.map((m, idx) => ({ m, idx })).reverse();
+
+    container.innerHTML = `
+      <!-- Year Selector Toolbar -->
+      <div class="toolbar-row">
+        <div class="pill-strip">
+          ${state.flow.yearsOrder.map((y) => `
+            <button class="pill ${y === yrKey ? "active" : ""}" data-flow-year="${escapeHtml(y)}">${escapeHtml(y)} 年</button>
+          `).join("")}
+          <button class="pill add-pill" id="addYearBtn">+ 添加年份</button>
+        </div>
+
+        <div class="seg-control">
+          <button class="seg-btn ${ui.flowViewMode === "detail" ? "active" : ""}" data-flow-view="detail">月度卡片</button>
+          <button class="seg-btn ${ui.flowViewMode === "matrix" ? "active" : ""}" data-flow-view="matrix">全景表格</button>
+        </div>
+      </div>
+
+      <!-- Flow Hero Card -->
+      <div class="hero-card">
+        <div class="hero-top">
+          <div>
+            <div class="hero-label">
+              <span>${escapeHtml(yrKey)} · ${escapeHtml(monthLabel)} 现金与券商总额</span>
+            </div>
+            <div class="hero-value num">${fmtMoney(fromHkd(curCashHkd, dispCurr), dispCurr, dispCurr === "HKD" ? 0 : 0)}</div>
+            <div class="hero-subline">
+              ${cashDiffHkd !== null ? `
+                <span class="delta-badge ${cashDiffHkd >= 0 ? "up" : "down"} num">
+                  ${cashDiffHkd >= 0 ? "▲" : "▼"} ${fmtMoney(fromHkd(Math.abs(cashDiffHkd), dispCurr), dispCurr, 0)}
+                  ${cashDiffPct !== null ? ` (${cashDiffPct >= 0 ? "+" : ""}${cashDiffPct.toFixed(1)}%)` : ""}
+                </span>
+                <span>环比上月 (${escapeHtml(yr.months[mIdx - 1])})</span>
+              ` : `<span class="delta-badge neutral">年初首月基准</span>`}
+            </div>
+          </div>
+          <button class="btn btn-sm" style="background:rgba(255,255,255,0.14);color:#fff;border-color:rgba(255,255,255,0.2);" id="flowQuickAddMonthBtn">+ 添加月份</button>
+        </div>
+
+        <div class="hero-metrics">
+          <div class="hero-metric-item">
+            <div class="hero-metric-label">当月信用卡结单</div>
+            <div class="hero-metric-val num">${fmtMoney(fromHkd(curCardHkd, dispCurr), dispCurr, 0)}</div>
+          </div>
+          <div class="hero-metric-item">
+            <div class="hero-metric-label">全年累计卡消费</div>
+            <div class="hero-metric-val num">${fmtMoney(fromHkd(yearTotalCardHkd, dispCurr), dispCurr, 0)}</div>
+          </div>
+          <div class="hero-metric-item">
+            <div class="hero-metric-label">活跃结余账户</div>
+            <div class="hero-metric-val num">${activeAccountsCount} / ${yr.bankAccounts.length}</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Interactive Trend Chart -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">
+              ${ui.flowChartMode === "cash" ? `${escapeHtml(yrKey)} 月度结余走势` : `${escapeHtml(yrKey)} 月度信用卡支出`}
+            </div>
+            <div class="card-subtitle">点击图表任意月份可快速切换编辑 · 橙点代表有月度备注</div>
+          </div>
+          <div class="seg-control">
+            <button class="seg-btn ${ui.flowChartMode === "cash" ? "active" : ""}" data-flow-chart="cash">现金走势</button>
+            <button class="seg-btn ${ui.flowChartMode === "card" ? "active" : ""}" data-flow-chart="card">信用卡账单</button>
+          </div>
+        </div>
+        <div class="chart-box">
+          ${buildFlowChartSvg(yr, ui.flowChartMode, mIdx, dispCurr)}
+        </div>
+      </div>
+
+      ${ui.flowViewMode === "detail" ? `
+        <!-- Month Selector Strip (Newest Month on Far Left + Add Month on Left) -->
+        <div class="toolbar-row" style="margin-bottom:12px;">
+          <div class="pill-strip" style="flex:1;">
+            <button class="pill add-pill month-pill" id="addMonthPillBtn">+ 月</button>
+            ${monthsNewestFirst.map(({ m, idx }) => `
+              <button class="pill month-pill ${idx === mIdx ? "active" : ""}" data-select-month="${idx}">
+                <span>${escapeHtml(m)}</span>
+                ${(yr.comments[idx] || "").trim() ? `<span class="comment-dot" title="有月度备注"></span>` : ""}
+              </button>
+            `).join("")}
+          </div>
+        </div>
+
+        <!-- Monthly Comment Banner -->
+        <div class="comment-banner ${currentComment ? "" : "empty"}">
+          <div style="flex:1;min-width:0;">
+            <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;color:${currentComment ? "#b45309" : "#64748b"};margin-bottom:3px;">
+              ${escapeHtml(yrKey)} ${escapeHtml(monthLabel)} · Comment 月度备忘
+            </div>
+            <div class="comment-text">${currentComment ? escapeHtml(currentComment) : "暂无月度备注（如交租、大额入账、保险、旅游等）"}</div>
+          </div>
+          <div style="display:flex;gap:6px;flex-shrink:0;">
+            <button class="btn btn-sm btn-ghost" id="editMonthCommentBtn">${currentComment ? "编辑备注" : "+ 添加 Comment"}</button>
+            ${commentsSummary.length ? `<button class="btn btn-sm btn-ghost" id="toggleAllCommentsBtn">全年(${commentsSummary.length})</button>` : ""}
+          </div>
+        </div>
+
+        ${ui.showAllYearComments && commentsSummary.length ? `
+          <div class="card" style="background:#fffdf7;border-color:rgba(217,119,6,0.2);">
+            <div class="card-header" style="margin-bottom:8px;">
+              <div class="card-title" style="font-size:13.5px;">${escapeHtml(yrKey)} 全年 Comment 备忘汇总</div>
+              <button class="btn btn-sm btn-ghost" id="closeAllCommentsBtn">收起</button>
+            </div>
+            <div class="ledger-list">
+              ${commentsSummary.map((item) => `
+                <div class="ledger-row" data-select-month="${item.idx}" style="background:#fff;">
+                  <div class="ledger-left">
+                    <span class="tag tag-joint">${escapeHtml(item.m)}</span>
+                    <div style="font-size:13px;color:var(--ink);white-space:pre-wrap;">${escapeHtml(item.text)}</div>
+                  </div>
+                  <span style="font-size:11px;color:var(--accent);font-weight:600;">跳转</span>
+                </div>
+              `).join("")}
+            </div>
+          </div>
+        ` : ""}
+
+        <!-- Bank & Credit Card Two-Column Split -->
+        <div class="split-layout">
+          <!-- Bank & Brokerage Balances -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">银行与券商结余</div>
+                <div class="card-subtitle">点击任意账户修改金额（支持逗号或 + 号自动求和）</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <button class="btn btn-sm btn-ghost" id="flowSyncIbkrBtn" ${ibkrSyncInFlight ? "disabled" : ""} title="直接从 IBKR 接口拉取净值更新，并双向写回 Google Sheet">${ibkrSyncInFlight ? "同步IBKR..." : "刷新 IBKR"}</button>
+                <label class="switch-label" style="color:var(--ink-muted);">
+                  <input type="checkbox" class="switch-input" id="hideZeroAccountsToggle" ${hideZero ? "checked" : ""}/>
+                  <span>隐藏0元</span>
+                </label>
+                <button class="btn btn-sm btn-ghost" id="addBankAcctBtn">+ 账户</button>
+              </div>
+            </div>
+
+            <div class="ledger-list">
+              ${visibleBankAccts.map((acct) => {
+                const valHkd = Number((yr.balances[acct.id] || [])[mIdx]) || 0;
+                const prevHkd = mIdx > 0 ? (Number((yr.balances[acct.id] || [])[mIdx - 1]) || 0) : null;
+                const diffHkd = prevHkd !== null ? valHkd - prevHkd : null;
+                const share = curCashHkd > 0 ? (valHkd / curCashHkd) * 100 : 0;
+                const formula = (yr.balanceFormulas || {})[`${acct.id}:${mIdx}`] || "";
+                const isIbkrLatest = acct.id === "ibkr" && yrKey === state.flow.yearsOrder[0] && mIdx === yr.months.length - 1;
+
+                return `
+                  <div class="ledger-row ${valHkd === 0 ? "zero-row" : ""}" data-edit-balance="${acct.id}">
+                    <div class="ledger-left">
+                      ${BankIcons.renderHtml(acct.name, acct.id, acct.category === "broker" ? "broker" : "bank")}
+                      <div style="min-width:0;flex:1;">
+                        <div class="ledger-name">
+                          <span>${escapeHtml(acct.name)}</span>
+                          <span class="tag tag-rating">${acct.category === "broker" ? "券商" : "银行"}</span>
+                          ${isIbkrLatest ? `<span class="tag tag-ibkr-live">IBKR 接口直连</span>` : ""}
+                          ${formula ? `<span class="tag tag-formula">=${escapeHtml(formula)}</span>` : ""}
+                        </div>
+                        ${valHkd > 0 ? `
+                          <div class="share-bar"><div class="share-bar-fill" style="width:${Math.min(100, Math.max(2, share)).toFixed(1)}%"></div></div>
+                        ` : `<div class="ledger-meta">点击录入 ${escapeHtml(monthLabel)} 结余</div>`}
+                      </div>
+                    </div>
+                    <div class="ledger-right">
+                      <div class="ledger-amount num">${fmtMoney(fromHkd(valHkd, dispCurr), dispCurr, 0)}</div>
+                      ${diffHkd !== null && diffHkd !== 0 ? `
+                        <div class="ledger-delta num ${diffHkd > 0 ? "up" : "down"}">
+                          ${diffHkd > 0 ? "+" : ""}${fmtMoney(fromHkd(diffHkd, dispCurr), dispCurr, 0)}
+                        </div>
+                      ` : `<div class="ledger-delta flat">${valHkd > 0 ? `${share.toFixed(1)}%` : "—"}</div>`}
+                    </div>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          </div>
+
+          <!-- Credit Card Statements -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">信用卡结单金额</div>
+                <div class="card-subtitle">
+                  ${escapeHtml(monthLabel)} 合计 <strong class="num" style="color:var(--rose);">${fmtMoney(fromHkd(curCardHkd, dispCurr), dispCurr, 0)}</strong>
+                  ${cardDiffHkd !== null ? ` (${cardDiffHkd >= 0 ? "+" : ""}${fmtMoney(fromHkd(cardDiffHkd, dispCurr), dispCurr, 0)} 环比)` : ""}
+                </div>
+              </div>
+              <button class="btn btn-sm btn-ghost" id="addCardAcctBtn">+ 信用卡</button>
+            </div>
+
+            <div class="ledger-list">
+              ${yr.creditCards.map((cc) => {
+                const valHkd = Number((yr.cardBills[cc.id] || [])[mIdx]) || 0;
+                const prevHkd = mIdx > 0 ? (Number((yr.cardBills[cc.id] || [])[mIdx - 1]) || 0) : null;
+                const diffHkd = prevHkd !== null ? valHkd - prevHkd : null;
+                const share = curCardHkd > 0 ? (valHkd / curCardHkd) * 100 : 0;
+                const key = `${cc.id}:${mIdx}`;
+                const formula = (yr.cardFormulas || {})[key] || "";
+                const subItems = (yr.cardSubItems || {})[key] || [];
+
+                return `
+                  <div class="ledger-row ${valHkd === 0 ? "zero-row" : ""}" data-edit-card="${cc.id}">
+                    <div class="ledger-left">
+                      ${BankIcons.renderHtml(cc.name, cc.id, "card")}
+                      <div style="min-width:0;flex:1;">
+                        <div class="ledger-name">
+                          <span>${escapeHtml(cc.name)}</span>
+                          ${!subItems.length && formula ? `<span class="tag tag-formula">=${escapeHtml(formula)}</span>` : ""}
+                        </div>
+                        ${subItems.length ? `
+                          <div class="subcard-chips num">
+                            ${subItems.map((sc) => `<span class="subcard-chip">${escapeHtml(sc.name)} ${fmtPlain(sc.amount, 0)}</span>`).join("")}
+                          </div>
+                        ` : ""}
+                        ${valHkd > 0 ? `
+                          <div class="share-bar"><div class="share-bar-fill card-fill" style="width:${Math.min(100, Math.max(2, share)).toFixed(1)}%"></div></div>
+                        ` : `<div class="ledger-meta">本期无结单 · 点击录入或添加子卡分项</div>`}
+                      </div>
+                    </div>
+                    <div class="ledger-right">
+                      <div class="ledger-amount num ${valHkd > 0 ? "negative" : ""}">${fmtMoney(fromHkd(valHkd, dispCurr), dispCurr, 0)}</div>
+                      ${diffHkd !== null && diffHkd !== 0 ? `
+                        <div class="ledger-delta num ${diffHkd > 0 ? "down" : "up"}">
+                          ${diffHkd > 0 ? "+" : ""}${fmtMoney(fromHkd(diffHkd, dispCurr), dispCurr, 0)}
+                        </div>
+                      ` : `<div class="ledger-delta flat">${valHkd > 0 ? `${share.toFixed(1)}%` : "—"}</div>`}
+                    </div>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          </div>
+        </div>
+      ` : `
+        <!-- Full Year Spreadsheet Matrix Mode (Newest Month on Left) -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">${escapeHtml(yrKey)} 全年现金流与信用卡全景矩阵 (最新月份居左 · HKD)</div>
+              <div class="card-subtitle">点击任意单元格即可直接修改金额、添加子卡分项或月度 Comment</div>
+            </div>
+            <div style="display:flex;gap:6px;">
+              <button class="btn btn-sm btn-ghost" id="matrixAddMonthBtn">+ 添加月份</button>
+              <button class="btn btn-sm btn-ghost" id="matrixAddBankBtn">+ 添加账户</button>
+            </div>
+          </div>
+          <div class="matrix-wrap">
+            <table class="matrix-table num">
+              <thead>
+                <tr>
+                  <th>项目 / 账户</th>
+                  ${monthsNewestFirst.map(({ m }) => `<th>${escapeHtml(m)}</th>`).join("")}
+                </tr>
+              </thead>
+              <tbody>
+                <tr class="section-row"><td colspan="${yr.months.length + 1}">现金与券商账户结余</td></tr>
+                ${yr.bankAccounts.map((acct) => `
+                  <tr>
+                    <td>${escapeHtml(acct.name)}</td>
+                    ${monthsNewestFirst.map(({ idx }) => {
+                      const v = Number((yr.balances[acct.id] || [])[idx]) || 0;
+                      return `<td class="matrix-cell" data-matrix-balance="${acct.id}:${idx}">${v ? fmtPlain(v, 0) : "—"}</td>`;
+                    }).join("")}
+                  </tr>
+                `).join("")}
+                <tr class="total-row">
+                  <td>现金总额</td>
+                  ${monthsNewestFirst.map(({ idx }) => `<td>${fmtPlain(getFlowMonthCashTotal(yr, idx), 0)}</td>`).join("")}
+                </tr>
+                <tr>
+                  <td style="color:#b45309;">Comment</td>
+                  ${monthsNewestFirst.map(({ idx }) => {
+                    const c = (yr.comments[idx] || "").trim();
+                    return `<td class="matrix-cell has-comment" data-matrix-comment="${idx}" title="${escapeHtml(c)}">${c ? escapeHtml(c.replace(/\n/g, " / ")) : "＋"}</td>`;
+                  }).join("")}
+                </tr>
+                <tr class="section-row"><td colspan="${yr.months.length + 1}" style="background:#fff1f2;color:#be123c;">信用卡结单金额</td></tr>
+                <tr class="total-row">
+                  <td style="color:#be123c;">信用卡合计</td>
+                  ${monthsNewestFirst.map(({ idx }) => `<td style="color:#be123c;">${fmtPlain(getFlowMonthCardTotal(yr, idx), 0)}</td>`).join("")}
+                </tr>
+                ${yr.creditCards.map((cc) => `
+                  <tr>
+                    <td>${escapeHtml(cc.name)}</td>
+                    ${monthsNewestFirst.map(({ idx }) => {
+                      const v = Number((yr.cardBills[cc.id] || [])[idx]) || 0;
+                      return `<td class="matrix-cell" data-matrix-card="${cc.id}:${idx}">${v ? fmtPlain(v, 0) : "—"}</td>`;
+                    }).join("")}
+                  </tr>
+                `).join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `}
+    `;
+
+    // Bind Flow Events
+    container.querySelectorAll("[data-flow-year]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        ui.flowYear = btn.dataset.flowYear;
+        ui.flowMonthIdx = state.flow.years[ui.flowYear].months.length - 1;
+        renderFlow();
+      });
+    });
+
+    container.querySelectorAll("[data-flow-view]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        ui.flowViewMode = btn.dataset.flowView;
+        renderFlow();
+      });
+    });
+
+    container.querySelectorAll("[data-flow-chart]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        ui.flowChartMode = btn.dataset.flowChart;
+        renderFlow();
+      });
+    });
+
+    container.querySelectorAll("[data-select-month]").forEach((el) => {
+      el.addEventListener("click", () => {
+        ui.flowMonthIdx = Number(el.dataset.selectMonth);
+        renderFlow();
+      });
+    });
+
+    const addYearBtn = document.getElementById("addYearBtn");
+    if (addYearBtn) addYearBtn.addEventListener("click", openAddYearModal);
+
+    ["flowQuickAddMonthBtn", "addMonthPillBtn", "matrixAddMonthBtn"].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.addEventListener("click", openAddMonthModal);
+    });
+
+    const editCmtBtn = document.getElementById("editMonthCommentBtn");
+    if (editCmtBtn) editCmtBtn.addEventListener("click", () => openEditCommentModal(ui.flowMonthIdx));
+
+    const toggleCmtBtn = document.getElementById("toggleAllCommentsBtn");
+    if (toggleCmtBtn) toggleCmtBtn.addEventListener("click", () => {
+      ui.showAllYearComments = !ui.showAllYearComments;
+      renderFlow();
+    });
+    const closeCmtBtn = document.getElementById("closeAllCommentsBtn");
+    if (closeCmtBtn) closeCmtBtn.addEventListener("click", () => {
+      ui.showAllYearComments = false;
+      renderFlow();
+    });
+
+    const hideZeroToggle = document.getElementById("hideZeroAccountsToggle");
+    if (hideZeroToggle) {
+      hideZeroToggle.addEventListener("change", (e) => {
+        state.settings.hideZeroFlowAccounts = e.target.checked;
+        commitState();
+      });
+    }
+
+    ["addBankAcctBtn", "matrixAddBankBtn"].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.addEventListener("click", () => openAddFlowAccountModal("bank"));
+    });
+    const flowSyncIbkrBtn = document.getElementById("flowSyncIbkrBtn");
+    if (flowSyncIbkrBtn) flowSyncIbkrBtn.addEventListener("click", () => syncIbkrLive({ silent: false, writeBackToSheet: true }));
+    const addCardBtn = document.getElementById("addCardAcctBtn");
+    if (addCardBtn) addCardBtn.addEventListener("click", () => openAddFlowAccountModal("card"));
+
+    container.querySelectorAll("[data-edit-balance]").forEach((row) => {
+      row.addEventListener("click", () => openEditFlowAmountModal("bank", row.dataset.editBalance, ui.flowMonthIdx));
+    });
+    container.querySelectorAll("[data-edit-card]").forEach((row) => {
+      row.addEventListener("click", () => openEditFlowAmountModal("card", row.dataset.editCard, ui.flowMonthIdx));
+    });
+    container.querySelectorAll("[data-matrix-balance]").forEach((cell) => {
+      cell.addEventListener("click", () => {
+        const [acctId, idx] = cell.dataset.matrixBalance.split(":");
+        openEditFlowAmountModal("bank", acctId, Number(idx));
+      });
+    });
+    container.querySelectorAll("[data-matrix-card]").forEach((cell) => {
+      cell.addEventListener("click", () => {
+        const [ccId, idx] = cell.dataset.matrixCard.split(":");
+        openEditFlowAmountModal("card", ccId, Number(idx));
+      });
+    });
+    container.querySelectorAll("[data-matrix-comment]").forEach((cell) => {
+      cell.addEventListener("click", () => openEditCommentModal(Number(cell.dataset.matrixComment)));
+    });
+  }
+
+  // ---- Flow Modals ----
+  function openEditFlowAmountModal(kind, id, mIdx) {
+    const yr = state.flow.years[ui.flowYear];
+    const monthLabel = yr.months[mIdx];
+    const isBank = kind === "bank";
+    const item = isBank
+      ? yr.bankAccounts.find((a) => a.id === id)
+      : yr.creditCards.find((c) => c.id === id);
+    if (!item) return;
+
+    const cellKey = `${id}:${mIdx}`;
+    const currentVal = Number((isBank ? yr.balances[id] : yr.cardBills[id])[mIdx]) || 0;
+    const formulaMap = isBank ? (yr.balanceFormulas || {}) : (yr.cardFormulas || {});
+    const currentFormula = formulaMap[cellKey] || "";
+    const initialInput = currentFormula || (currentVal ? String(currentVal) : "");
+
+    // Sub-card breakdown state (for Credit Cards only; preserves existing months untouched unless user adds sub-cards)
+    let subItems = (!isBank && yr.cardSubItems && Array.isArray(yr.cardSubItems[cellKey]))
+      ? structuredClone(yr.cardSubItems[cellKey])
+      : [];
+
+    const savedTpl = (state.flow.cardTemplates && state.flow.cardTemplates[id]) || [];
+    const defaultSuggestions = !isBank ? BankIcons.getCardSuggestions(item.name, id) : [];
+    const allCardChips = Array.from(new Set([...savedTpl, ...defaultSuggestions]));
+
+    openModal({
+      title: `${ui.flowYear} ${monthLabel} · ${item.name} (${isBank ? "现金结余" : "信用卡结单"})`,
+      bodyHtml: `
+        <div class="form-group">
+          <label class="form-label">总金额 (HKD) — 支持逗号隔开自动求和，如 100,200,300 或 6704+5150</label>
+          <input type="text" class="form-input num" id="flowAmtInput" value="${escapeHtml(initialInput)}" placeholder="例如: 100,200 或 11444+1500+5251" autofocus />
+          <div class="calc-preview num" id="flowCalcPreview">当前数值: HK$${fmtPlain(currentVal, 2)}</div>
+          <div class="form-hint">提示：可用英文/中文逗号（100,200 或 100，200）或 + 号隔开多笔金额，系统自动求和。</div>
+        </div>
+
+        ${!isBank ? `
+          <div class="subcard-box">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+              <div>
+                <div style="font-size:12.5px;font-weight:700;color:var(--ink);">分卡明细 (可选 · 自动求和带入总金额)</div>
+                <div style="font-size:11px;color:var(--ink-muted);">例如添加 Red卡 100、Visa 200；已有金额月份不添加则保持原样</div>
+              </div>
+              <button type="button" class="btn btn-sm btn-ghost" id="addCustomSubCardBtn">+ 自定义子卡</button>
+            </div>
+            <div id="subCardsList"></div>
+            <div class="quick-chips" id="quickCardChips">
+              ${allCardChips.map((name) => `<button type="button" class="quick-chip" data-add-chip="${escapeHtml(name)}">+ ${escapeHtml(name)}</button>`).join("")}
+            </div>
+          </div>
+        ` : ""}
+      `,
+      footerHtml: `
+        <button class="btn btn-danger" id="flowClearAmtBtn" style="margin-right:auto;">清零</button>
+        <button class="btn btn-ghost" id="flowCancelBtn">取消</button>
+        <button class="btn btn-primary" id="flowSaveAmtBtn">保存修改</button>
+      `,
+      onMount: () => {
+        const input = document.getElementById("flowAmtInput");
+        const preview = document.getElementById("flowCalcPreview");
+        let lastManualInput = initialInput;
+
+        function updatePreview() {
+          const res = evalAmountExpr(input.value);
+          if (!res.ok) {
+            preview.style.background = "var(--rose-soft)";
+            preview.style.color = "var(--rose)";
+            preview.textContent = res.error;
+          } else {
+            preview.style.background = "var(--emerald-soft)";
+            preview.style.color = "#065f46";
+            const exprNote = res.formula ? ` · 算式: ${res.formula}` : "";
+            preview.textContent = `计算结果: HK$${fmtPlain(res.value, 2)} (≈ US$${fmtPlain(fromHkd(res.value, "USD"), 0)})${exprNote}`;
+          }
+        }
+
+        function syncTotalFromSubCards() {
+          if (isBank) return;
+          if (!subItems.length) {
+            input.readOnly = false;
+            input.style.background = "";
+            input.value = lastManualInput;
+            updatePreview();
+            return;
+          }
+          const parts = [];
+          subItems.forEach((sc) => {
+            const parsed = evalAmountExpr(sc.rawAmount != null ? sc.rawAmount : sc.amount);
+            sc.amount = parsed.ok ? parsed.value : 0;
+            if (sc.amount > 0) parts.push(String(sc.amount));
+          });
+          input.value = parts.length ? parts.join("+") : "0";
+          input.readOnly = true;
+          input.style.background = "var(--surface-muted)";
+          updatePreview();
+        }
+
+        function renderSubCards() {
+          if (isBank) return;
+          const listEl = document.getElementById("subCardsList");
+          if (!listEl) return;
+          if (!subItems.length) {
+            listEl.innerHTML = `<div style="font-size:11.5px;color:var(--ink-faint);padding:2px 0 4px;">暂未拆分具体子卡，点击下方快捷卡名即可快速添加分项：</div>`;
+          } else {
+            listEl.innerHTML = subItems.map((sc, idx) => `
+              <div class="subcard-row">
+                <input type="text" class="form-input" data-sub-name="${idx}" value="${escapeHtml(sc.name)}" placeholder="子卡名称 (如 Red卡)" />
+                <input type="text" class="form-input num" data-sub-amt="${idx}" value="${escapeHtml(sc.rawAmount != null ? sc.rawAmount : (sc.amount || ""))}" placeholder="金额 (支持逗号求和)" />
+                <button type="button" class="icon-btn" data-sub-del="${idx}" title="移除该子卡" style="width:32px;height:32px;color:var(--rose);">×</button>
+              </div>
+            `).join("");
+
+            listEl.querySelectorAll("[data-sub-name]").forEach((el) => {
+              el.addEventListener("input", () => {
+                subItems[Number(el.dataset.subName)].name = el.value;
+              });
+            });
+            listEl.querySelectorAll("[data-sub-amt]").forEach((el) => {
+              el.addEventListener("input", () => {
+                subItems[Number(el.dataset.subAmt)].rawAmount = el.value;
+                syncTotalFromSubCards();
+              });
+            });
+            listEl.querySelectorAll("[data-sub-del]").forEach((btn) => {
+              btn.addEventListener("click", () => {
+                subItems.splice(Number(btn.dataset.subDel), 1);
+                renderSubCards();
+                syncTotalFromSubCards();
+              });
+            });
+          }
+        }
+
+        if (!isBank) {
+          renderSubCards();
+          if (subItems.length) syncTotalFromSubCards();
+
+          document.getElementById("addCustomSubCardBtn").addEventListener("click", () => {
+            subItems.push({ name: "", amount: 0, rawAmount: "" });
+            renderSubCards();
+            syncTotalFromSubCards();
+            const inputs = document.querySelectorAll("[data-sub-name]");
+            if (inputs.length) inputs[inputs.length - 1].focus();
+          });
+
+          document.querySelectorAll("[data-add-chip]").forEach((chip) => {
+            chip.addEventListener("click", () => {
+              const cardName = chip.dataset.addChip;
+              subItems.push({ name: cardName, amount: 0, rawAmount: "" });
+              renderSubCards();
+              syncTotalFromSubCards();
+              const amtInputs = document.querySelectorAll("[data-sub-amt]");
+              if (amtInputs.length) amtInputs[amtInputs.length - 1].focus();
+            });
+          });
+        }
+
+        if (!subItems.length) {
+          input.focus();
+          input.select();
+        }
+        updatePreview();
+        input.addEventListener("input", () => {
+          if (!subItems.length) lastManualInput = input.value;
+          updatePreview();
+        });
+
+        function save() {
+          if (!isBank && subItems.length) syncTotalFromSubCards();
+          const res = evalAmountExpr(input.value);
+          if (!res.ok) {
+            showToast(res.error, "error");
+            return;
+          }
+          if (isBank) {
+            if (!yr.balances[id]) yr.balances[id] = new Array(yr.months.length).fill(0);
+            yr.balances[id][mIdx] = res.value;
+            yr.balanceFormulas = yr.balanceFormulas || {};
+            if (res.formula) yr.balanceFormulas[cellKey] = res.formula;
+            else delete yr.balanceFormulas[cellKey];
+          } else {
+            if (!yr.cardBills[id]) yr.cardBills[id] = new Array(yr.months.length).fill(0);
+            yr.cardBills[id][mIdx] = res.value;
+            yr.cardFormulas = yr.cardFormulas || {};
+            if (res.formula) yr.cardFormulas[cellKey] = res.formula;
+            else delete yr.cardFormulas[cellKey];
+
+            yr.cardSubItems = yr.cardSubItems || {};
+            const validSubs = subItems
+              .map((sc) => ({
+                name: (sc.name || "子卡").trim() || "子卡",
+                amount: Number(sc.amount) || 0
+              }))
+              .filter((sc) => sc.amount > 0 || sc.name !== "子卡");
+
+            if (validSubs.length) {
+              yr.cardSubItems[cellKey] = validSubs;
+              // Remember custom card names as quick chips for future months
+              state.flow.cardTemplates = state.flow.cardTemplates || {};
+              const existingTpl = state.flow.cardTemplates[id] || [];
+              state.flow.cardTemplates[id] = Array.from(new Set([...existingTpl, ...validSubs.map((s) => s.name)]));
+            } else {
+              delete yr.cardSubItems[cellKey];
+            }
+          }
+          closeModal();
+          commitState(`已更新 ${item.name} (${monthLabel}) 为 HK$${fmtPlain(res.value, 0)}`);
+        }
+
+        input.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); });
+        document.getElementById("flowSaveAmtBtn").addEventListener("click", save);
+        document.getElementById("flowCancelBtn").addEventListener("click", closeModal);
+        document.getElementById("flowClearAmtBtn").addEventListener("click", () => {
+          subItems = [];
+          if (!isBank) {
+            renderSubCards();
+            syncTotalFromSubCards();
+          }
+          input.value = "0";
+          save();
+        });
+      }
+    });
+  }
+
+  function openEditCommentModal(mIdx) {
+    const yr = state.flow.years[ui.flowYear];
+    const monthLabel = yr.months[mIdx];
+    const existing = yr.comments[mIdx] || "";
+    openModal({
+      title: `${ui.flowYear} ${monthLabel} · 月度 Comment 备注`,
+      bodyHtml: `
+        <div class="form-group">
+          <label class="form-label">大额收支 / 异常变动说明</label>
+          <textarea class="form-textarea" id="monthCommentInput" placeholder="例如：交租12万、10万美金入账、保险15万...">${escapeHtml(existing)}</textarea>
+          <div class="form-hint">支持换行记录多条重要资金事件，保存后会在月份栏显示橙色标记点。</div>
+        </div>
+      `,
+      footerHtml: `
+        <button class="btn btn-ghost" id="cmtCancelBtn">取消</button>
+        <button class="btn btn-primary" id="cmtSaveBtn">保存 Comment</button>
+      `,
+      onMount: () => {
+        const ta = document.getElementById("monthCommentInput");
+        ta.focus();
+        document.getElementById("cmtCancelBtn").addEventListener("click", closeModal);
+        document.getElementById("cmtSaveBtn").addEventListener("click", () => {
+          yr.comments[mIdx] = ta.value.trim();
+          closeModal();
+          commitState(`已保存 ${ui.flowYear} ${monthLabel} 备注`);
+        });
+      }
+    });
+  }
+
+  function openAddYearModal() {
+    const maxYear = Math.max(...state.flow.yearsOrder.map((y) => parseInt(y, 10) || 2026));
+    const suggested = String(maxYear + 1);
+    openModal({
+      title: "添加新的年份",
+      bodyHtml: `
+        <div class="form-group">
+          <label class="form-label">年份名称</label>
+          <input type="text" class="form-input num" id="newYearInput" value="${suggested}" placeholder="例如: 2027" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">月份初始化方式</label>
+          <select class="form-select" id="newYearMonthsMode">
+            <option value="single">仅创建 Jan（后续逐月添加）</option>
+            <option value="full12" selected>一次性创建 Jan – Dec 全年 12 个月</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="switch-label">
+            <input type="checkbox" class="switch-input" id="copyLatestBalancesCheck" checked />
+            <span>首月继承当前年份 (${escapeHtml(ui.flowYear)}) 最新月份的银行账户结余作为期初值</span>
+          </label>
+        </div>
+      `,
+      footerHtml: `
+        <button class="btn btn-ghost" id="yrCancelBtn">取消</button>
+        <button class="btn btn-primary" id="yrSaveBtn">创建年份</button>
+      `,
+      onMount: () => {
+        document.getElementById("yrCancelBtn").addEventListener("click", closeModal);
+        document.getElementById("yrSaveBtn").addEventListener("click", () => {
+          const yName = document.getElementById("newYearInput").value.trim();
+          if (!yName) return showToast("请输入年份", "error");
+          if (state.flow.years[yName]) return showToast(`${yName} 年已存在`, "error");
+
+          const srcYr = state.flow.years[ui.flowYear];
+          const full12 = document.getElementById("newYearMonthsMode").value === "full12";
+          const copyBal = document.getElementById("copyLatestBalancesCheck").checked;
+          const months = full12
+            ? ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+            : ["Jan"];
+
+          const balances = {};
+          const srcLastIdx = srcYr.months.length - 1;
+          srcYr.bankAccounts.forEach((a) => {
+            balances[a.id] = new Array(months.length).fill(0);
+            if (copyBal) {
+              balances[a.id][0] = Number((srcYr.balances[a.id] || [])[srcLastIdx]) || 0;
+            }
+          });
+          const cardBills = {};
+          srcYr.creditCards.forEach((c) => {
+            cardBills[c.id] = new Array(months.length).fill(0);
+          });
+
+          state.flow.years[yName] = {
+            months,
+            bankAccounts: structuredClone(srcYr.bankAccounts),
+            creditCards: structuredClone(srcYr.creditCards),
+            balances,
+            balanceFormulas: {},
+            cardBills,
+            cardFormulas: {},
+            comments: new Array(months.length).fill("")
+          };
+          state.flow.yearsOrder.unshift(yName);
+          ui.flowYear = yName;
+          ui.flowMonthIdx = 0;
+          closeModal();
+          commitState(`已新增 ${yName} 年账本`);
+        });
+      }
+    });
+  }
+
+  function openAddMonthModal() {
+    const yr = state.flow.years[ui.flowYear];
+    const standard = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const nextStd = standard.find((m) => !yr.months.includes(m)) || `M${yr.months.length + 1}`;
+    openModal({
+      title: `为 ${ui.flowYear} 年添加新月份`,
+      bodyHtml: `
+        <div class="form-group">
+          <label class="form-label">月份名称</label>
+          <input type="text" class="form-input" id="newMonthName" value="${escapeHtml(nextStd)}" placeholder="例如: Jan / Feb / 13月年终" />
+        </div>
+        <div class="form-group">
+          <label class="switch-label">
+            <input type="checkbox" class="switch-input" id="copyPrevMonthBal" checked />
+            <span>自动带入上一期 (${escapeHtml(yr.months[yr.months.length - 1] || "")}) 各银行账户结余方便微调</span>
+          </label>
+        </div>
+      `,
+      footerHtml: `
+        <button class="btn btn-ghost" id="mCancelBtn">取消</button>
+        <button class="btn btn-primary" id="mSaveBtn">添加月份</button>
+      `,
+      onMount: () => {
+        document.getElementById("mCancelBtn").addEventListener("click", closeModal);
+        document.getElementById("mSaveBtn").addEventListener("click", () => {
+          const mName = document.getElementById("newMonthName").value.trim();
+          if (!mName) return showToast("请输入月份名称", "error");
+          const copyPrev = document.getElementById("copyPrevMonthBal").checked;
+          const prevIdx = yr.months.length - 1;
+
+          yr.months.push(mName);
+          yr.comments.push("");
+          yr.bankAccounts.forEach((a) => {
+            if (!yr.balances[a.id]) yr.balances[a.id] = [];
+            const prevVal = copyPrev && prevIdx >= 0 ? (Number(yr.balances[a.id][prevIdx]) || 0) : 0;
+            yr.balances[a.id].push(prevVal);
+          });
+          yr.creditCards.forEach((c) => {
+            if (!yr.cardBills[c.id]) yr.cardBills[c.id] = [];
+            yr.cardBills[c.id].push(0);
+          });
+          ui.flowMonthIdx = yr.months.length - 1;
+          closeModal();
+          commitState(`已在 ${ui.flowYear} 年添加 ${mName}`);
+        });
+      }
+    });
+  }
+
+  function openAddFlowAccountModal(kind) {
+    const isBank = kind === "bank";
+    openModal({
+      title: isBank ? `添加银行 / 券商账户 (${ui.flowYear})` : `添加信用卡 (${ui.flowYear})`,
+      bodyHtml: `
+        <div class="form-group">
+          <label class="form-label">账户名称</label>
+          <input type="text" class="form-input" id="newFlowAcctName" placeholder="${isBank ? "例如: ZA Bank / 东亚 / Schwab" : "例如: Citi / DBS / 东亚卡"}" />
+        </div>
+        ${isBank ? `
+          <div class="form-group">
+            <label class="form-label">账户类型</label>
+            <select class="form-select" id="newFlowAcctCat">
+              <option value="bank">银行账户</option>
+              <option value="broker">券商账户</option>
+            </select>
+          </div>
+        ` : ""}
+      `,
+      footerHtml: `
+        <button class="btn btn-ghost" id="faCancelBtn">取消</button>
+        <button class="btn btn-primary" id="faSaveBtn">添加</button>
+      `,
+      onMount: () => {
+        const inp = document.getElementById("newFlowAcctName");
+        inp.focus();
+        document.getElementById("faCancelBtn").addEventListener("click", closeModal);
+        document.getElementById("faSaveBtn").addEventListener("click", () => {
+          const name = inp.value.trim();
+          if (!name) return showToast("请输入账户名称", "error");
+          const yr = state.flow.years[ui.flowYear];
+          const id = `${kind}_${Date.now()}`;
+          if (isBank) {
+            const category = document.getElementById("newFlowAcctCat").value;
+            yr.bankAccounts.push({ id, name, category });
+            yr.balances[id] = new Array(yr.months.length).fill(0);
+          } else {
+            yr.creditCards.push({ id, name });
+            yr.cardBills[id] = new Array(yr.months.length).fill(0);
+          }
+          closeModal();
+          commitState(`已添加${isBank ? "账户" : "信用卡"}: ${name}`);
+        });
+      }
+    });
+  }
+
+  // =========================================================================
+  // MODULE 2: ASSET RENDERER & ACTIONS
+  // =========================================================================
+  function computeAssetTotals() {
+    const totalBondMvUsd = state.bonds.reduce((s, b) => s + (Number(b.marketValue) || 0), 0);
+    const totalBondCostUsd = state.bonds.reduce((s, b) => s + bondCostUsd(b), 0);
+    const bondMvHkd = toHkd(totalBondMvUsd, "USD");
+    const bondFluctUsd = state.bonds.reduce((s, b) => s + bondEffectivePnlUsd(b), 0);
+
+    const coreOthersHkd = state.asset.holdings
+      .filter((h) => h.group === "core")
+      .reduce((s, h) => s + toHkd(h.amount, h.currency), 0);
+    const insuranceHkd = state.asset.holdings
+      .filter((h) => h.group === "insurance")
+      .reduce((s, h) => s + toHkd(h.amount, h.currency), 0);
+    const babyHkd = state.asset.holdings
+      .filter((h) => h.group === "baby")
+      .reduce((s, h) => s + toHkd(h.amount, h.currency), 0);
+
+    const personalTotalHkd = bondMvHkd + coreOthersHkd + insuranceHkd;
+    const grandTotalHkd = state.settings.includeBabyAssets ? personalTotalHkd + babyHkd : personalTotalHkd;
+
+    return {
+      bondMvUsd: totalBondMvUsd,
+      bondCostUsd: totalBondCostUsd,
+      bondMvHkd,
+      bondFluctUsd,
+      coreOthersHkd,
+      insuranceHkd,
+      babyHkd,
+      personalTotalHkd,
+      grandTotalHkd
+    };
+  }
+
+  function buildDonutSvg(segments) {
+    const total = segments.reduce((s, x) => s + Math.max(0, x.value), 0) || 1;
+    const r = 58;
+    const cx = 78;
+    const cy = 78;
+    const circ = 2 * Math.PI * r;
+    let offset = 0;
+
+    return `
+      <svg viewBox="0 0 156 156" width="156" height="156">
+        <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#f1f5f9" stroke-width="20"/>
+        ${segments.filter((s) => s.value > 0).map((seg) => {
+          const frac = seg.value / total;
+          const dash = Math.max(0, frac * circ - 2);
+          const el = `
+            <circle
+              cx="${cx}" cy="${cy}" r="${r}"
+              fill="none"
+              stroke="${seg.color}"
+              stroke-width="20"
+              stroke-dasharray="${dash.toFixed(2)} ${circ.toFixed(2)}"
+              stroke-dashoffset="${(-offset).toFixed(2)}"
+              transform="rotate(-90 ${cx} ${cy})"
+            />
+          `;
+          offset += frac * circ;
+          return el;
+        }).join("")}
+      </svg>
+    `;
+  }
+
+  function getInflowLabels() {
+    const custom = state.asset && state.asset.inflowLabels;
+    return {
+      col1: (custom && custom.col1) || "来源 A",
+      col2: (custom && custom.col2) || "来源 B",
+      cash: (custom && custom.cash) || "现金"
+    };
+  }
+
+  function getRowCol1(r) { return Number(r.col1 != null ? r.col1 : r.duweiqing) || 0; }
+  function getRowCol2(r) { return Number(r.col2 != null ? r.col2 : r.zhangjiguo) || 0; }
+
+  function buildYearlyInflowSvg(summary, dispCurr) {
+    const W = 640;
+    const H = 185;
+    const padL = 16;
+    const padR = 16;
+    const padT = 26;
+    const padB = 30;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const totals = summary.map((r) => getRowCol1(r) + getRowCol2(r) + (Number(r.cash) || 0));
+    const maxVal = Math.max(...totals, 1);
+    const step = plotW / Math.max(1, summary.length);
+    const barW = Math.min(44, step * 0.52);
+
+    return `
+      <svg class="chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="历年大额资金流入">
+        <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="#e2e8f0"/>
+        ${summary.map((row, idx) => {
+          const total = totals[idx];
+          const x = padL + idx * step + (step - barW) / 2;
+          let curY = padT + plotH;
+          const parts = [
+            { val: getRowCol2(row), color: "#2563eb" },
+            { val: getRowCol1(row), color: "#d97706" },
+            { val: Number(row.cash) || 0, color: "#10b981" }
+          ];
+          const rects = parts.map((p) => {
+            if (!p.val) return "";
+            const h = (p.val / maxVal) * plotH;
+            curY -= h;
+            return `<rect x="${x.toFixed(1)}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${p.color}"/>`;
+          }).join("");
+
+          return `
+            <g>
+              ${rects}
+              <text x="${(x + barW / 2).toFixed(1)}" y="${Math.max(14, curY - 6).toFixed(1)}" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f172a">${fmtCompact(fromHkd(total, dispCurr), dispCurr)}</text>
+              <text x="${(x + barW / 2).toFixed(1)}" y="${H - 10}" text-anchor="middle" font-size="11.5" font-weight="600" fill="#475569">${escapeHtml(row.year)}</text>
+            </g>
+          `;
+        }).join("")}
+      </svg>
+    `;
+  }
+
+  function renderAsset() {
+    const container = document.getElementById("panel-asset");
+    const dispCurr = state.settings.displayCurrency;
+    const t = computeAssetTotals();
+
+    const segments = [
+      { label: "债券组合净值", value: t.bondMvHkd, color: "#1e3a8a" },
+      { label: "流动资金与股票", value: t.coreOthersHkd, color: "#0ea5e9" },
+      { label: "保险与 MPF", value: t.insuranceHkd, color: "#10b981" }
+    ];
+    if (state.settings.includeBabyAssets) {
+      segments.push({ label: "宝宝资产账户", value: t.babyHkd, color: "#f59e0b" });
+    }
+
+    const inflowLabels = getInflowLabels();
+    const totalHistoricalInflowHkd = state.asset.yearlyInflowSummary.reduce(
+      (s, r) => s + getRowCol1(r) + getRowCol2(r) + (Number(r.cash) || 0), 0
+    );
+
+    const inflowYears = Array.from(new Set(state.asset.inflows.map((x) => (x.date || "").slice(0, 4)))).sort().reverse();
+    const filteredInflows = ui.assetInflowYearFilter === "ALL"
+      ? state.asset.inflows
+      : state.asset.inflows.filter((x) => (x.date || "").startsWith(ui.assetInflowYearFilter));
+    const filteredInflowSumHkd = filteredInflows.reduce((s, x) => s + (Number(x.amountHkd) || 0), 0);
+
+    const coreItems = state.asset.holdings.filter((h) => h.group === "core");
+    const insItems = state.asset.holdings.filter((h) => h.group === "insurance");
+    const babyItems = state.asset.holdings.filter((h) => h.group === "baby");
+
+    container.innerHTML = `
+      <!-- Asset Total Scale Hero -->
+      <div class="hero-card asset-hero">
+        <div class="hero-top">
+          <div>
+            <div class="hero-label">当前资产总规模 (${state.settings.includeBabyAssets ? "含宝宝合并口径" : "个人核心口径"})</div>
+            <div class="hero-value num">${fmtMoney(fromHkd(t.grandTotalHkd, dispCurr), dispCurr, 0)}</div>
+            <div class="hero-subline num">
+              <span>HK$ ${fmtPlain(t.grandTotalHkd, 0)}</span>
+              <span>·</span>
+              <span>US$ ${fmtPlain(fromHkd(t.grandTotalHkd, "USD"), 0)}</span>
+              <span>·</span>
+              <span>€ ${fmtPlain(fromHkd(t.grandTotalHkd, "EUR"), 0)}</span>
+            </div>
+          </div>
+
+          <label class="switch-label" style="color:rgba(255,255,255,0.9);background:rgba(255,255,255,0.12);padding:6px 10px;border-radius:999px;">
+            <input type="checkbox" class="switch-input" id="includeBabyToggle" ${state.settings.includeBabyAssets ? "checked" : ""}/>
+            <span>计入宝宝资产</span>
+          </label>
+        </div>
+
+        <div class="hero-metrics">
+          <div class="hero-metric-item">
+            <div class="hero-metric-label">债券净市值 (联动Bond)</div>
+            <div class="hero-metric-val num">${fmtMoney(fromHkd(t.bondMvHkd, dispCurr), dispCurr, 0)}</div>
+          </div>
+          <div class="hero-metric-item">
+            <div class="hero-metric-label">债券市值波动</div>
+            <div class="hero-metric-val num" style="color:${t.bondFluctUsd >= 0 ? "#6ee7b7" : "#fda4af"};">
+              ${t.bondFluctUsd >= 0 ? "+" : ""}${fmtMoney(convertCurrency(t.bondFluctUsd, "USD", dispCurr), dispCurr, 0)}
+            </div>
+          </div>
+          <div class="hero-metric-item">
+            <div class="hero-metric-label">历年大额累计流入</div>
+            <div class="hero-metric-val num">${fmtMoney(fromHkd(totalHistoricalInflowHkd, dispCurr), dispCurr, 0)}</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Allocation & Holdings Split -->
+      <div class="split-layout">
+        <!-- Left: Allocation Donut + Asset Items -->
+        <div>
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">资产结构分布</div>
+                <div class="card-subtitle">按最新汇率实时折算 (${escapeHtml(dispCurr)})</div>
+              </div>
+              <button class="btn btn-sm btn-ghost" id="addAssetHoldingBtn">+ 新增资产</button>
+            </div>
+
+            <div class="donut-layout">
+              <div class="donut-svg-wrap">
+                ${buildDonutSvg(segments)}
+                <div class="donut-center">
+                  <div style="font-size:10px;color:var(--ink-muted);font-weight:600;">总规模</div>
+                  <div class="num" style="font-size:14px;font-weight:800;color:var(--ink);">${fmtCompact(fromHkd(t.grandTotalHkd, dispCurr), dispCurr)}</div>
+                </div>
+              </div>
+              <div class="donut-legend">
+                ${segments.map((seg) => {
+                  const pct = t.grandTotalHkd > 0 ? (seg.value / t.grandTotalHkd) * 100 : 0;
+                  return `
+                    <div class="legend-item">
+                      <div class="legend-left">
+                        <span class="legend-swatch" style="background:${seg.color};"></span>
+                        <span>${escapeHtml(seg.label)}</span>
+                      </div>
+                      <div class="num" style="font-weight:700;">
+                        ${fmtMoney(fromHkd(seg.value, dispCurr), dispCurr, 0)}
+                        <span style="color:var(--ink-muted);font-weight:500;font-size:11px;margin-left:4px;">${pct.toFixed(1)}%</span>
+                      </div>
+                    </div>
+                  `;
+                }).join("")}
+              </div>
+            </div>
+          </div>
+
+          <!-- Core & Insurance Asset Ledger -->
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">资产明细账户</div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button class="btn btn-sm btn-ghost" id="assetSyncIbkrBtn" ${ibkrSyncInFlight ? "disabled" : ""} title="从 IBKR 接口直连更新债券组合净市值与股票，并写回 Google Sheet">${ibkrSyncInFlight ? "同步IBKR..." : "刷新 IBKR"}</button>
+                <button class="btn btn-sm btn-ghost" id="syncLiquidFromFlowBtn" title="读取 Flow 最新月银行现金余额更新流动资金">同步Flow银行现金</button>
+              </div>
+            </div>
+
+            <div class="ledger-list">
+              <!-- Linked Bond Net Value Row -->
+              <div class="ledger-row" id="jumpToBondFromAsset" style="background:#eff6ff;border-color:rgba(37,99,235,0.16);">
+                <div class="ledger-left">
+                  ${BankIcons.renderHtml("IBKR", "ibkr", "broker")}
+                  <div>
+                    <div class="ledger-name">
+                      <span>债券组合净市值 (${state.bonds.length} 支)</span>
+                      <span class="tag tag-ibkr-live">IBKR 接口直连</span>
+                    </div>
+                    <div class="ledger-meta num">成本 $${fmtPlain(t.bondCostUsd, 0)} · 盈亏 ${t.bondFluctUsd >= 0 ? "+" : ""}$${fmtPlain(t.bondFluctUsd, 0)} USD${state.ibkrLastReport ? ` · 同步 ${escapeHtml(state.ibkrLastReport.syncedAt || state.ibkrLastReport.asOfDate)}` : ""}</div>
+                  </div>
+                </div>
+                <div class="ledger-right">
+                  <div class="ledger-amount num">${fmtMoney(fromHkd(t.bondMvHkd, dispCurr), dispCurr, 0)}</div>
+                  <div class="ledger-delta flat num">US$${fmtPlain(t.bondMvUsd, 0)}</div>
+                </div>
+              </div>
+
+              ${[...coreItems, ...insItems].map((h) => {
+                const hkdVal = toHkd(h.amount, h.currency);
+                return `
+                  <div class="ledger-row" data-edit-holding="${h.id}">
+                    <div class="ledger-left">
+                      <div class="acct-avatar ${h.group === "insurance" ? "inflow" : "bank"}">${h.group === "insurance" ? "保" : "资"}</div>
+                      <div style="min-width:0;">
+                        <div class="ledger-name">
+                          <span>${escapeHtml(h.name)}</span>
+                          <span class="tag tag-rating">${escapeHtml(h.currency)}</span>
+                        </div>
+                        <div class="ledger-meta">${escapeHtml(h.note || "点击编辑金额")}</div>
+                      </div>
+                    </div>
+                    <div class="ledger-right">
+                      <div class="ledger-amount num">${fmtMoney(fromHkd(hkdVal, dispCurr), dispCurr, 0)}</div>
+                      <div class="ledger-delta flat num">${h.currency !== dispCurr ? fmtMoney(h.amount, h.currency, 0) : ""}</div>
+                    </div>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+
+            <!-- Baby Sub-portfolio -->
+            <div style="margin-top:14px;padding-top:12px;border-top:1px dashed var(--border-strong);">
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+                <span style="font-size:12.5px;font-weight:700;color:var(--gold);">宝宝资产子账户 (小计 ${fmtMoney(fromHkd(t.babyHkd, dispCurr), dispCurr, 0)})</span>
+                <span class="tag tag-joint">${state.settings.includeBabyAssets ? "已计入总规模" : "独立统计"}</span>
+              </div>
+              <div class="ledger-list">
+                ${babyItems.map((h) => {
+                  const hkdVal = toHkd(h.amount, h.currency);
+                  return `
+                    <div class="ledger-row" data-edit-holding="${h.id}">
+                      <div class="ledger-left">
+                        <div class="acct-avatar asset">宝</div>
+                        <div style="min-width:0;">
+                          <div class="ledger-name">
+                            <span>${escapeHtml(h.name)}</span>
+                            <span class="tag tag-rating">${escapeHtml(h.currency)}</span>
+                          </div>
+                          <div class="ledger-meta">${escapeHtml(h.note || "")}</div>
+                        </div>
+                      </div>
+                      <div class="ledger-right">
+                        <div class="ledger-amount num">${fmtMoney(fromHkd(hkdVal, dispCurr), dispCurr, 0)}</div>
+                        <div class="ledger-delta flat num">${h.currency !== dispCurr ? fmtMoney(h.amount, h.currency, 0) : ""}</div>
+                      </div>
+                    </div>
+                  `;
+                }).join("")}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: Large Capital Inflows -->
+        <div>
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">大额资金流入追踪</div>
+                <div class="card-subtitle">历年累计 ${fmtMoney(fromHkd(totalHistoricalInflowHkd, dispCurr), dispCurr, 0)} · 支持逐笔记录</div>
+              </div>
+              <button class="btn btn-sm btn-primary" id="addInflowBtn">+ 记录大额流入</button>
+            </div>
+
+            <!-- Yearly Stacked Bar Chart -->
+            <div class="chart-box" style="margin-bottom:10px;">
+              ${buildYearlyInflowSvg(state.asset.yearlyInflowSummary, dispCurr)}
+            </div>
+            <div style="display:flex;gap:14px;justify-content:center;font-size:11.5px;color:var(--ink-secondary);margin-bottom:14px;">
+              <span><span class="legend-swatch" style="display:inline-block;background:#2563eb;margin-right:4px;"></span>${escapeHtml(inflowLabels.col2)}</span>
+              <span><span class="legend-swatch" style="display:inline-block;background:#d97706;margin-right:4px;"></span>${escapeHtml(inflowLabels.col1)}</span>
+              <span><span class="legend-swatch" style="display:inline-block;background:#10b981;margin-right:4px;"></span>${escapeHtml(inflowLabels.cash)}</span>
+            </div>
+
+            <div class="toolbar-row" style="margin-bottom:10px;">
+              <div class="seg-control">
+                <button class="seg-btn ${ui.assetInflowView === "log" ? "active" : ""}" data-inflow-view="log">逐笔明细 (${state.asset.inflows.length})</button>
+                <button class="seg-btn ${ui.assetInflowView === "yearly" ? "active" : ""}" data-inflow-view="yearly">年度汇总 (2021-2026)</button>
+              </div>
+            </div>
+
+            ${ui.assetInflowView === "log" ? `
+              <div class="pill-strip" style="margin-bottom:10px;">
+                <button class="pill btn-sm ${ui.assetInflowYearFilter === "ALL" ? "active" : ""}" data-inflow-yr="ALL">全部 (${state.asset.inflows.length})</button>
+                ${inflowYears.map((y) => `
+                  <button class="pill btn-sm ${ui.assetInflowYearFilter === y ? "active" : ""}" data-inflow-yr="${y}">${y}</button>
+                `).join("")}
+              </div>
+              <div style="font-size:12px;color:var(--ink-muted);margin-bottom:8px;">
+                当前筛选合计：<strong class="num" style="color:var(--emerald);">${fmtMoney(fromHkd(filteredInflowSumHkd, dispCurr), dispCurr, 0)}</strong>
+              </div>
+              <div class="ledger-list">
+                ${filteredInflows.map((inf) => `
+                  <div class="ledger-row" data-edit-inflow="${inf.id}">
+                    <div class="ledger-left">
+                      <div class="acct-avatar inflow">入</div>
+                      <div style="min-width:0;">
+                        <div class="ledger-name">
+                          <span>${escapeHtml(inf.source)}</span>
+                          <span class="tag tag-source">${escapeHtml(inf.date)}</span>
+                        </div>
+                        <div class="ledger-meta">${escapeHtml(inf.note || (inf.group === "col2" || inf.group === "zhangjiguo" ? `归类：${inflowLabels.col2}` : (inf.group === "col1" || inf.group === "duweiqing") ? `归类：${inflowLabels.col1}` : `归类：${inflowLabels.cash}`))}</div>
+                      </div>
+                    </div>
+                    <div class="ledger-right">
+                      <div class="ledger-amount positive num">+${fmtMoney(fromHkd(inf.amountHkd, dispCurr), dispCurr, 0)}</div>
+                      <div class="ledger-delta flat num">${dispCurr !== "HKD" ? `HK$${fmtPlain(inf.amountHkd, 0)}` : `US$${fmtPlain(fromHkd(inf.amountHkd, "USD"), 0)}`}</div>
+                    </div>
+                  </div>
+                `).join("")}
+              </div>
+            ` : `
+              <div class="matrix-wrap">
+                <table class="matrix-table num">
+                  <thead>
+                    <tr>
+                      <th>年份</th>
+                      <th>${escapeHtml(inflowLabels.col1)}</th>
+                      <th>${escapeHtml(inflowLabels.col2)}</th>
+                      <th>${escapeHtml(inflowLabels.cash)}</th>
+                      <th>年度合计</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${state.asset.yearlyInflowSummary.map((row, idx) => {
+                      const c1 = getRowCol1(row);
+                      const c2 = getRowCol2(row);
+                      const rowSum = c1 + c2 + (Number(row.cash) || 0);
+                      return `
+                        <tr class="matrix-cell" data-edit-yr-inflow="${idx}">
+                          <td>${escapeHtml(row.year)}</td>
+                          <td>${c1 ? fmtPlain(c1, 0) : "—"}</td>
+                          <td>${c2 ? fmtPlain(c2, 0) : "—"}</td>
+                          <td>${row.cash ? fmtPlain(row.cash, 0) : "—"}</td>
+                          <td style="font-weight:700;color:var(--emerald);">${fmtPlain(rowSum, 0)}</td>
+                        </tr>
+                      `;
+                    }).join("")}
+                    <tr class="total-row">
+                      <td>总计 (HKD)</td>
+                      <td>${fmtPlain(state.asset.yearlyInflowSummary.reduce((s, r) => s + getRowCol1(r), 0), 0)}</td>
+                      <td>${fmtPlain(state.asset.yearlyInflowSummary.reduce((s, r) => s + getRowCol2(r), 0), 0)}</td>
+                      <td>${fmtPlain(state.asset.yearlyInflowSummary.reduce((s, r) => s + (Number(r.cash) || 0), 0), 0)}</td>
+                      <td style="color:var(--emerald);">${fmtPlain(totalHistoricalInflowHkd, 0)}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="form-hint" style="margin-top:6px;">点击任意年份行可编辑该年度来源汇总金额。</div>
+            `}
+          </div>
+        </div>
+      </div>
+    `;
+
+    // Bind Asset Events
+    document.getElementById("includeBabyToggle").addEventListener("change", (e) => {
+      state.settings.includeBabyAssets = e.target.checked;
+      commitState();
+    });
+
+    document.getElementById("jumpToBondFromAsset").addEventListener("click", () => switchTab("bond"));
+    document.getElementById("addAssetHoldingBtn").addEventListener("click", () => openHoldingModal(null));
+    document.getElementById("addInflowBtn").addEventListener("click", () => openInflowModal(null));
+    const assetSyncIbkrBtn = document.getElementById("assetSyncIbkrBtn");
+    if (assetSyncIbkrBtn) assetSyncIbkrBtn.addEventListener("click", () => syncIbkrLive({ silent: false, writeBackToSheet: true }));
+
+    document.getElementById("syncLiquidFromFlowBtn").addEventListener("click", () => {
+      const latestYrKey = state.flow.yearsOrder[0];
+      const yr = state.flow.years[latestYrKey];
+      const lastIdx = yr.months.length - 1;
+      const bankOnlyHkd = yr.bankAccounts
+        .filter((a) => a.category === "bank")
+        .reduce((s, a) => s + (Number((yr.balances[a.id] || [])[lastIdx]) || 0), 0);
+      const liq = state.asset.holdings.find((h) => h.id === "liquid_hkd");
+      if (liq) {
+        liq.amount = Math.round(bankOnlyHkd);
+        liq.note = `已同步 ${latestYrKey} ${yr.months[lastIdx]} 全部银行账户结余`;
+        commitState(`流动资金已同步为 HK$${fmtPlain(liq.amount, 0)}`);
+      }
+    });
+
+    container.querySelectorAll("[data-edit-holding]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const h = state.asset.holdings.find((x) => x.id === el.dataset.editHolding);
+        if (h) openHoldingModal(h);
+      });
+    });
+
+    container.querySelectorAll("[data-inflow-view]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        ui.assetInflowView = btn.dataset.inflowView;
+        renderAsset();
+      });
+    });
+
+    container.querySelectorAll("[data-inflow-yr]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        ui.assetInflowYearFilter = btn.dataset.inflowYr;
+        renderAsset();
+      });
+    });
+
+    container.querySelectorAll("[data-edit-inflow]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const inf = state.asset.inflows.find((x) => x.id === el.dataset.editInflow);
+        if (inf) openInflowModal(inf);
+      });
+    });
+
+    container.querySelectorAll("[data-edit-yr-inflow]").forEach((row) => {
+      row.addEventListener("click", () => openEditYearlySummaryModal(Number(row.dataset.editYrInflow)));
+    });
+  }
+
+  // ---- Asset Modals ----
+  function openHoldingModal(holding) {
+    const isNew = !holding;
+    const h = holding || { id: `asset_${Date.now()}`, name: "", group: "core", currency: "HKD", amount: 0, note: "" };
+    openModal({
+      title: isNew ? "新增资产项" : `编辑资产 · ${h.name}`,
+      bodyHtml: `
+        <div class="form-group">
+          <label class="form-label">资产名称</label>
+          <input type="text" class="form-input" id="hName" value="${escapeHtml(h.name)}" placeholder="例如：股票、定期存款、基金、房产" />
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label class="form-label">所属分类</label>
+            <select class="form-select" id="hGroup">
+              <option value="core" ${h.group === "core" ? "selected" : ""}>核心投资与现金</option>
+              <option value="insurance" ${h.group === "insurance" ? "selected" : ""}>保险与强积金</option>
+              <option value="baby" ${h.group === "baby" ? "selected" : ""}>宝宝资产账户</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label">币种</label>
+            <select class="form-select" id="hCurr">
+              <option value="HKD" ${h.currency === "HKD" ? "selected" : ""}>HKD 港币</option>
+              <option value="USD" ${h.currency === "USD" ? "selected" : ""}>USD 美元</option>
+              <option value="CNH" ${h.currency === "CNH" ? "selected" : ""}>CNH 离岸人民币</option>
+              <option value="EUR" ${h.currency === "EUR" ? "selected" : ""}>EUR 欧元</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-group">
+          <label class="form-label">金额 (支持四则运算公式)</label>
+          <input type="text" class="form-input num" id="hAmount" value="${h.amount}" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">备注</label>
+          <input type="text" class="form-input" id="hNote" value="${escapeHtml(h.note || "")}" placeholder="可选说明" />
+        </div>
+      `,
+      footerHtml: `
+        ${!isNew ? `<button class="btn btn-danger" id="hDelBtn" style="margin-right:auto;">删除</button>` : ""}
+        <button class="btn btn-ghost" id="hCancelBtn">取消</button>
+        <button class="btn btn-primary" id="hSaveBtn">保存</button>
+      `,
+      onMount: () => {
+        document.getElementById("hCancelBtn").addEventListener("click", closeModal);
+        if (!isNew) {
+          document.getElementById("hDelBtn").addEventListener("click", () => {
+            state.asset.holdings = state.asset.holdings.filter((x) => x.id !== h.id);
+            closeModal();
+            commitState(`已删除资产项: ${h.name}`);
+          });
+        }
+        document.getElementById("hSaveBtn").addEventListener("click", () => {
+          const name = document.getElementById("hName").value.trim();
+          const res = evalAmountExpr(document.getElementById("hAmount").value);
+          if (!name) return showToast("请输入资产名称", "error");
+          if (!res.ok) return showToast(res.error, "error");
+          h.name = name;
+          h.group = document.getElementById("hGroup").value;
+          h.currency = document.getElementById("hCurr").value;
+          h.amount = res.value;
+          h.note = document.getElementById("hNote").value.trim();
+          if (isNew) state.asset.holdings.push(h);
+          closeModal();
+          commitState(`已保存资产: ${h.name}`);
+        });
+      }
+    });
+  }
+
+  function openInflowModal(inflow) {
+    const isNew = !inflow;
+    const now = new Date();
+    const defaultDate = `${now.getFullYear()}.${String(now.getMonth() + 1).padStart(2, "0")}`;
+    const labels = getInflowLabels();
+    const existingSources = Array.from(new Set([...(state.asset.inflows || []).map((x) => x.source).filter(Boolean), "CASH"]));
+    const inf = inflow || { id: `inf_${Date.now()}`, date: defaultDate, source: existingSources[0] || "CASH", group: "col2", amountHkd: 0, note: "" };
+    const normGroup = (inf.group === "zhangjiguo" || inf.group === "col2") ? "col2" : (inf.group === "duweiqing" || inf.group === "col1") ? "col1" : "cash";
+
+    openModal({
+      title: isNew ? "记录新的大额资金流入" : `编辑大额流入 · ${inf.date}`,
+      bodyHtml: `
+        <div class="form-row">
+          <div class="form-group">
+            <label class="form-label">入账日期 (YYYY.MM)</label>
+            <input type="text" class="form-input num" id="infDate" value="${escapeHtml(inf.date)}" placeholder="2026.12" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">资金来源 / 付款人</label>
+            <input type="text" class="form-input" id="infSource" value="${escapeHtml(inf.source)}" list="sourceSuggestions" />
+            <datalist id="sourceSuggestions">
+              ${existingSources.map((s) => `<option value="${escapeHtml(s)}"></option>`).join("")}
+            </datalist>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label class="form-label">入账金额 (HKD · 支持逗号求和或 50000*7.8)</label>
+            <input type="text" class="form-input num" id="infAmount" value="${inf.amountHkd || ""}" placeholder="例如: 390000 或 50000*7.8" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">年度汇总归类</label>
+            <select class="form-select" id="infGroup">
+              <option value="col2" ${normGroup === "col2" ? "selected" : ""}>${escapeHtml(labels.col2)}</option>
+              <option value="col1" ${normGroup === "col1" ? "selected" : ""}>${escapeHtml(labels.col1)}</option>
+              <option value="cash" ${normGroup === "cash" ? "selected" : ""}>${escapeHtml(labels.cash)}</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-group">
+          <label class="form-label">备注说明</label>
+          <input type="text" class="form-input" id="infNote" value="${escapeHtml(inf.note || "")}" placeholder="例如：50,000 USD 汇款入账" />
+        </div>
+        ${isNew ? `
+          <div class="form-group">
+            <label class="switch-label">
+              <input type="checkbox" class="switch-input" id="infSyncYearly" checked />
+              <span>同时将本笔金额累加到对应年份的来源汇总表中</span>
+            </label>
+          </div>
+        ` : ""}
+      `,
+      footerHtml: `
+        ${!isNew ? `<button class="btn btn-danger" id="infDelBtn" style="margin-right:auto;">删除</button>` : ""}
+        <button class="btn btn-ghost" id="infCancelBtn">取消</button>
+        <button class="btn btn-primary" id="infSaveBtn">保存记录</button>
+      `,
+      onMount: () => {
+        document.getElementById("infCancelBtn").addEventListener("click", closeModal);
+        if (!isNew) {
+          document.getElementById("infDelBtn").addEventListener("click", () => {
+            state.asset.inflows = state.asset.inflows.filter((x) => x.id !== inf.id);
+            closeModal();
+            commitState("已删除该笔流入记录");
+          });
+        }
+        document.getElementById("infSaveBtn").addEventListener("click", () => {
+          const date = document.getElementById("infDate").value.trim();
+          const source = document.getElementById("infSource").value.trim();
+          const res = evalAmountExpr(document.getElementById("infAmount").value);
+          const group = document.getElementById("infGroup").value;
+          const note = document.getElementById("infNote").value.trim();
+          if (!date || !source) return showToast("请填写日期与来源", "error");
+          if (!res.ok || res.value <= 0) return showToast("请输入有效的正数金额", "error");
+
+          inf.date = date;
+          inf.source = source;
+          inf.group = group;
+          inf.amountHkd = res.value;
+          inf.note = note || (res.formula ? res.formula : "");
+
+          if (isNew) {
+            state.asset.inflows.unshift(inf);
+            if (document.getElementById("infSyncYearly").checked) {
+              const yrStr = date.slice(0, 4);
+              let yrRow = state.asset.yearlyInflowSummary.find((r) => r.year === yrStr);
+              if (!yrRow) {
+                yrRow = { year: yrStr, col1: 0, col2: 0, cash: 0 };
+                state.asset.yearlyInflowSummary.push(yrRow);
+                state.asset.yearlyInflowSummary.sort((a, b) => a.year.localeCompare(b.year));
+              }
+              if (group === "col1") {
+                yrRow.col1 = getRowCol1(yrRow) + res.value;
+              } else if (group === "col2") {
+                yrRow.col2 = getRowCol2(yrRow) + res.value;
+              } else {
+                yrRow.cash = (Number(yrRow.cash) || 0) + res.value;
+              }
+            }
+          }
+          closeModal();
+          commitState(`已记录大额流入 +HK$${fmtPlain(res.value, 0)}`);
+        });
+      }
+    });
+  }
+
+  function openEditYearlySummaryModal(idx) {
+    const row = state.asset.yearlyInflowSummary[idx];
+    if (!row) return;
+    const labels = getInflowLabels();
+    openModal({
+      title: `编辑 ${row.year} 年大额流入来源汇总 (HKD)`,
+      bodyHtml: `
+        <div class="form-group">
+          <label class="form-label">${escapeHtml(labels.col1)} (HKD)</label>
+          <input type="text" class="form-input num" id="ysCol1" value="${getRowCol1(row)}" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">${escapeHtml(labels.col2)} (HKD)</label>
+          <input type="text" class="form-input num" id="ysCol2" value="${getRowCol2(row)}" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">${escapeHtml(labels.cash)} (HKD)</label>
+          <input type="text" class="form-input num" id="ysCash" value="${row.cash || 0}" />
+        </div>
+      `,
+      footerHtml: `
+        <button class="btn btn-ghost" id="ysCancel">取消</button>
+        <button class="btn btn-primary" id="ysSave">保存</button>
+      `,
+      onMount: () => {
+        document.getElementById("ysCancel").addEventListener("click", closeModal);
+        document.getElementById("ysSave").addEventListener("click", () => {
+          const d = evalAmountExpr(document.getElementById("ysCol1").value);
+          const z = evalAmountExpr(document.getElementById("ysCol2").value);
+          const c = evalAmountExpr(document.getElementById("ysCash").value);
+          if (!d.ok || !z.ok || !c.ok) return showToast("请输入有效数字或公式", "error");
+          row.col1 = d.value;
+          row.col2 = z.value;
+          row.cash = c.value;
+          delete row.duweiqing;
+          delete row.zhangjiguo;
+          closeModal();
+          commitState(`已更新 ${row.year} 年度来源汇总`);
+        });
+      }
+    });
+  }
+
+  // =========================================================================
+  // MODULE 3: BOND RENDERER & ACTIONS
+  // =========================================================================
+  function computeMonthlyCouponSchedule(bondsList) {
+    const months = Array.from({ length: 12 }, (_, idx) => ({
+      month: idx + 1,
+      events: [],
+      totalUsd: 0
+    }));
+
+    bondsList.forEach((b) => {
+      const semiUsd = bondAnnualCouponUsd(b) / Math.max(1, (b.payMonths || []).length);
+      (b.payMonths || []).forEach((m) => {
+        const mObj = months[m - 1];
+        if (!mObj) return;
+        mObj.events.push({
+          bondId: b.id,
+          day: b.payDay || 1,
+          issuer: b.issuer,
+          name: b.name,
+          account: b.account,
+          maturityYear: (b.maturity || "").slice(0, 4),
+          amountUsd: semiUsd
+        });
+        mObj.totalUsd += semiUsd;
+      });
+    });
+
+    months.forEach((m) => m.events.sort((a, b) => a.day - b.day));
+    return months;
+  }
+
+  function findNextUpcomingPayout(schedule) {
+    const now = new Date();
+    const curY = now.getFullYear();
+    const todayStart = new Date(curY, now.getMonth(), now.getDate()).getTime();
+    let best = null;
+
+    [curY, curY + 1].forEach((yr) => {
+      schedule.forEach((m) => {
+        m.events.forEach((ev) => {
+          const dt = new Date(yr, m.month - 1, ev.day);
+          const diffDays = Math.round((dt.getTime() - todayStart) / (24 * 3600 * 1000));
+          if (diffDays >= 0 && (!best || diffDays < best.diffDays)) {
+            best = { ...ev, month: m.month, year: yr, diffDays };
+          }
+        });
+      });
+    });
+    return best;
+  }
+
+  function buildCouponChartSvg(schedule, dispCurr) {
+    const vals = schedule.map((m) => convertCurrency(m.totalUsd, "USD", dispCurr));
+    const maxVal = Math.max(...vals, 1);
+    const avg = vals.reduce((a, b) => a + b, 0) / 12;
+    const curMonth = new Date().getMonth() + 1;
+
+    const W = 720;
+    const H = 195;
+    const padL = 14;
+    const padR = 14;
+    const padT = 26;
+    const padB = 30;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const step = plotW / 12;
+    const barW = Math.min(34, step * 0.56);
+    const avgY = padT + plotH - (avg / maxVal) * plotH;
+
+    return `
+      <svg class="chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="每月债券派息柱状图">
+        <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="#e2e8f0"/>
+        <line x1="${padL}" y1="${avgY.toFixed(1)}" x2="${W - padR}" y2="${avgY.toFixed(1)}" stroke="#b45309" stroke-dasharray="4 4" stroke-opacity="0.55"/>
+        <text x="${W - padR}" y="12" text-anchor="end" font-size="10.5" font-weight="700" fill="#b45309">虚线月均 ${fmtMoney(avg, dispCurr, 0)}</text>
+        ${vals.map((v, idx) => {
+          const m = idx + 1;
+          const isCur = m === curMonth;
+          const h = Math.max(3, (v / maxVal) * plotH);
+          const x = padL + idx * step + (step - barW) / 2;
+          const y = padT + plotH - h;
+          return `
+            <g>
+              <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="6" fill="${isCur ? "#d97706" : "#1e293b"}" opacity="${isCur ? "1" : "0.86"}"/>
+              <text x="${(x + barW / 2).toFixed(1)}" y="${Math.max(14, y - 5).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="${isCur ? "700" : "600"}" fill="${isCur ? "#b45309" : "#475569"}">${v > 0 ? fmtCompact(v, dispCurr).replace(/^[^0-9-]+/, "") : ""}</text>
+              <text x="${(x + barW / 2).toFixed(1)}" y="${H - 10}" text-anchor="middle" font-size="11" font-weight="${isCur ? "800" : "500"}" fill="${isCur ? "#b45309" : "#64748b"}">${m}月</text>
+            </g>
+          `;
+        }).join("")}
+      </svg>
+    `;
+  }
+
+  function renderBond() {
+    const container = document.getElementById("panel-bond");
+    const dispCurr = state.settings.displayCurrency;
+    const allBonds = state.bonds;
+
+    const indBonds = allBonds.filter((b) => b.account === "individual");
+    const jntBonds = allBonds.filter((b) => b.account === "joint");
+
+    function summarize(list) {
+      const unitsK = list.reduce((s, b) => s + (Number(b.unitsK) || 0), 0);
+      const costUsd = list.reduce((s, b) => s + bondCostUsd(b), 0);
+      const mvUsd = list.reduce((s, b) => s + (Number(b.marketValue) || 0), 0);
+      const pnlUsd = list.reduce((s, b) => s + bondEffectivePnlUsd(b), 0);
+      const annualUsd = list.reduce((s, b) => s + bondAnnualCouponUsd(b), 0);
+      const weightedYtm = costUsd > 0
+        ? list.reduce((s, b) => s + calcBondYTM(b) * bondCostUsd(b), 0) / costUsd
+        : 0;
+      const ibkrSyncedCount = list.filter((b) => b.ibkrPnlUsd != null).length;
+      return {
+        count: list.length,
+        unitsK,
+        costUsd,
+        mvUsd,
+        pnlUsd,
+        annualUsd,
+        ibkrSyncedCount,
+        currentYield: costUsd > 0 ? (annualUsd / costUsd) * 100 : 0,
+        weightedYtm
+      };
+    }
+
+    const sumAll = summarize(allBonds);
+    const sumInd = summarize(indBonds);
+    const sumJnt = summarize(jntBonds);
+
+    const activeBondsRaw = ui.bondAccountFilter === "individual"
+      ? indBonds
+      : ui.bondAccountFilter === "joint"
+        ? jntBonds
+        : allBonds;
+
+    const activeSummary = ui.bondAccountFilter === "individual"
+      ? sumInd
+      : ui.bondAccountFilter === "joint"
+        ? sumJnt
+        : sumAll;
+
+    const sortedBonds = [...activeBondsRaw].sort((a, b) => {
+      if (ui.bondSort === "maturity") return (a.maturity || "").localeCompare(b.maturity || "");
+      if (ui.bondSort === "coupon") return bondAnnualCouponUsd(b) - bondAnnualCouponUsd(a);
+      if (ui.bondSort === "mv") return (b.marketValue || 0) - (a.marketValue || 0);
+      if (a.account !== b.account) return a.account === "individual" ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+
+    const schedule = computeMonthlyCouponSchedule(activeBondsRaw);
+    const nextPayout = findNextUpcomingPayout(schedule);
+    const curMonth = new Date().getMonth() + 1;
+    const indPct = sumAll.mvUsd > 0 ? (sumInd.mvUsd / sumAll.mvUsd) * 100 : 50;
+    const jntPct = 100 - indPct;
+
+    container.innerHTML = `
+      <!-- Bond Hero Card -->
+      <div class="hero-card bond-hero">
+        <div class="hero-top">
+          <div>
+            <div class="hero-label">
+              债券总持仓市值 · ${ui.bondAccountFilter === "all" ? "全部账户 (Individual + Joint)" : ui.bondAccountFilter === "individual" ? "Individual 个人账户" : "Joint 联名账户"}
+            </div>
+            <div class="hero-value num">${fmtMoney(convertCurrency(activeSummary.mvUsd, "USD", dispCurr), dispCurr, 0)}</div>
+            <div class="hero-subline num">
+              <span>面值 $${fmtPlain(activeSummary.unitsK * 1000, 0)} (${activeSummary.unitsK}K)</span>
+              <span>·</span>
+              <span>成本 $${fmtPlain(activeSummary.costUsd, 0)}</span>
+              <span class="delta-badge ${activeSummary.pnlUsd >= 0 ? "up" : "down"}">
+                ${activeSummary.pnlUsd >= 0 ? "+" : ""}$${fmtPlain(activeSummary.pnlUsd, 0)} ${activeSummary.ibkrSyncedCount === activeSummary.count && activeSummary.count > 0 ? "IBKR 未实现盈亏" : "市值波动"}
+              </span>
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;">
+            <button class="btn btn-sm" style="background:rgba(251,191,36,0.22);color:#fef3c7;border-color:rgba(251,191,36,0.38);" id="bondSyncIbkrBtn" ${ibkrSyncInFlight ? "disabled" : ""}>${ibkrSyncInFlight ? "同步中..." : "刷新 IBKR"}</button>
+            <button class="btn btn-sm" style="background:rgba(255,255,255,0.16);color:#fff;border-color:rgba(255,255,255,0.22);" id="addBondBtn">+ 新增债券</button>
+          </div>
+        </div>
+
+        <div class="hero-metrics">
+          <div class="hero-metric-item">
+            <div class="hero-metric-label">年化总派息</div>
+            <div class="hero-metric-val num" style="color:#fcd34d;">${fmtMoney(convertCurrency(activeSummary.annualUsd, "USD", dispCurr), dispCurr, 0)}</div>
+          </div>
+          <div class="hero-metric-item">
+            <div class="hero-metric-label">月均被动利息</div>
+            <div class="hero-metric-val num">${fmtMoney(convertCurrency(activeSummary.annualUsd / 12, "USD", dispCurr), dispCurr, 0)}</div>
+          </div>
+          <div class="hero-metric-item">
+            <div class="hero-metric-label">派息率 / 加权 YTM</div>
+            <div class="hero-metric-val num">${activeSummary.currentYield.toFixed(2)}% / ${activeSummary.weightedYtm.toFixed(2)}%</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Account Split (Individual vs Joint) -->
+      <div class="acct-split-grid">
+        <div class="acct-split-card ${ui.bondAccountFilter === "all" ? "active" : ""}" data-bond-filter="all">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
+            <span style="font-size:12px;font-weight:700;color:var(--ink);">全部持仓</span>
+            <span class="tag tag-rating">${sumAll.count} 支</span>
+          </div>
+          <div class="num" style="font-size:17px;font-weight:800;color:var(--ink);">${fmtMoney(convertCurrency(sumAll.mvUsd, "USD", dispCurr), dispCurr, 0)}</div>
+          <div class="num" style="font-size:11.5px;color:var(--ink-muted);margin-top:2px;">面值 ${sumAll.unitsK}K · 年息 $${fmtPlain(sumAll.annualUsd, 0)}</div>
+        </div>
+
+        <div class="acct-split-card ind ${ui.bondAccountFilter === "individual" ? "active" : ""}" data-bond-filter="individual">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
+            <span style="font-size:12px;font-weight:700;color:#1d4ed8;">Individual 个人</span>
+            <span class="tag tag-individual">${sumInd.count} 支 · ${indPct.toFixed(0)}%</span>
+          </div>
+          <div class="num" style="font-size:17px;font-weight:800;color:var(--ink);">${fmtMoney(convertCurrency(sumInd.mvUsd, "USD", dispCurr), dispCurr, 0)}</div>
+          <div class="num" style="font-size:11.5px;color:var(--ink-muted);margin-top:2px;">面值 ${sumInd.unitsK}K · 年息 $${fmtPlain(sumInd.annualUsd, 0)}</div>
+        </div>
+
+        <div class="acct-split-card jnt ${ui.bondAccountFilter === "joint" ? "active" : ""}" data-bond-filter="joint">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
+            <span style="font-size:12px;font-weight:700;color:#b45309;">Joint 联名</span>
+            <span class="tag tag-joint">${sumJnt.count} 支 · ${jntPct.toFixed(0)}%</span>
+          </div>
+          <div class="num" style="font-size:17px;font-weight:800;color:var(--ink);">${fmtMoney(convertCurrency(sumJnt.mvUsd, "USD", dispCurr), dispCurr, 0)}</div>
+          <div class="num" style="font-size:11.5px;color:var(--ink-muted);margin-top:2px;">面值 ${sumJnt.unitsK}K · 年息 $${fmtPlain(sumJnt.annualUsd, 0)}</div>
+        </div>
+      </div>
+
+      <div class="split-bar-track" title="Individual ${indPct.toFixed(1)}% vs Joint ${jntPct.toFixed(1)}%">
+        <div class="split-bar-ind" style="width:${indPct.toFixed(1)}%"></div>
+        <div class="split-bar-jnt" style="width:${jntPct.toFixed(1)}%"></div>
+      </div>
+
+      ${nextPayout ? `
+        <div class="next-payout-banner">
+          <div>
+            <div style="font-size:11px;font-weight:700;color:#047857;letter-spacing:0.03em;">下一次预计派息倒计时 · ${nextPayout.diffDays === 0 ? "今天到账" : `${nextPayout.diffDays} 天后`}</div>
+            <div style="font-size:13.5px;font-weight:700;color:#064e3b;margin-top:2px;">
+              ${nextPayout.month}月${nextPayout.day}日 · ${escapeHtml(nextPayout.issuer)} (${escapeHtml(nextPayout.name)})
+            </div>
+          </div>
+          <div class="num" style="text-align:right;">
+            <div style="font-size:16px;font-weight:800;color:#047857;">+${fmtMoney(convertCurrency(nextPayout.amountUsd, "USD", dispCurr), dispCurr, 2)}</div>
+            <div style="font-size:11px;color:#065f46;">US$${fmtPlain(nextPayout.amountUsd, 2)} · ${nextPayout.account}</div>
+          </div>
+        </div>
+      ` : ""}
+
+      <!-- Monthly Coupon Chart Card -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">每月派息现金流分布 (1月–12月)</div>
+            <div class="card-subtitle">基于当前筛选持仓实时计算 · 全年共计 <strong class="num">${fmtMoney(convertCurrency(activeSummary.annualUsd, "USD", dispCurr), dispCurr, 2)}</strong></div>
+          </div>
+          <div class="seg-control">
+            <button class="seg-btn ${ui.bondSubView === "both" ? "active" : ""}" data-bond-sub="both">总览</button>
+            <button class="seg-btn ${ui.bondSubView === "payouts" ? "active" : ""}" data-bond-sub="payouts">派息日历</button>
+            <button class="seg-btn ${ui.bondSubView === "holdings" ? "active" : ""}" data-bond-sub="holdings">持仓明细</button>
+          </div>
+        </div>
+        <div class="chart-box">
+          ${buildCouponChartSvg(schedule, dispCurr)}
+        </div>
+      </div>
+
+      <div class="${ui.bondSubView === "both" ? "split-layout" : ""}">
+        ${ui.bondSubView !== "holdings" ? `
+          <!-- Monthly Coupon Schedule List -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">精确派息日历</div>
+                <div class="card-subtitle">含 USD / HKD / EUR 三币种实收换算</div>
+              </div>
+              <span class="tag tag-joint num">全年 $${fmtPlain(activeSummary.annualUsd, 2)}</span>
+            </div>
+
+            <div>
+              ${schedule.map((m) => `
+                <div class="coupon-row ${m.month === curMonth ? "current-month" : ""}">
+                  <div class="coupon-month-badge num">
+                    <span>${m.month}月</span>
+                  </div>
+                  <div class="coupon-events">
+                    ${m.events.length ? m.events.map((ev) => `
+                      <div class="coupon-event-item">
+                        <span style="font-weight:700;color:var(--ink);">${m.month}/${ev.day}</span>
+                        <span>${escapeHtml(ev.issuer)}</span>
+                        <span class="tag ${ev.account === "individual" ? "tag-individual" : "tag-joint"}">${ev.account === "individual" ? "Ind" : "Joint"}</span>
+                        <span class="num" style="color:var(--ink-muted);">$${fmtPlain(ev.amountUsd, 2)}</span>
+                        <span style="font-size:10.5px;color:var(--ink-faint);">到期${ev.maturityYear}</span>
+                      </div>
+                    `).join("") : `<div class="coupon-event-item" style="color:var(--ink-faint);">本月无派息安排</div>`}
+                  </div>
+                  <div class="ledger-right num">
+                    <div style="font-size:14px;font-weight:700;color:var(--ink);">${fmtMoney(convertCurrency(m.totalUsd, "USD", dispCurr), dispCurr, 0)}</div>
+                    <div style="font-size:10.5px;color:var(--ink-muted);">
+                      $${fmtPlain(m.totalUsd, 0)} · €${fmtPlain(convertCurrency(m.totalUsd, "USD", "EUR"), 0)}
+                    </div>
+                  </div>
+                </div>
+              `).join("")}
+            </div>
+          </div>
+        ` : ""}
+
+        ${ui.bondSubView !== "payouts" ? `
+          <!-- Bond Holdings List -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">债券持仓明细 (${sortedBonds.length} 支)</div>
+                <div class="card-subtitle">点击任意债券编辑持仓、切换 Individual/Joint 或更新市值</div>
+              </div>
+              <select class="form-select" id="bondSortSelect" style="width:auto;padding:5px 10px;font-size:12px;">
+                <option value="account" ${ui.bondSort === "account" ? "selected" : ""}>按账户分组</option>
+                <option value="maturity" ${ui.bondSort === "maturity" ? "selected" : ""}>按到期时间</option>
+                <option value="coupon" ${ui.bondSort === "coupon" ? "selected" : ""}>按年息从高到低</option>
+                <option value="mv" ${ui.bondSort === "mv" ? "selected" : ""}>按当前市值</option>
+              </select>
+            </div>
+
+            <div>
+              ${sortedBonds.map((b) => {
+                const cost = bondCostUsd(b);
+                const annual = bondAnnualCouponUsd(b);
+                const cy = bondCurrentYieldPct(b);
+                const ytm = calcBondYTM(b);
+                const pnl = bondEffectivePnlUsd(b);
+                const isIbkrPnl = b.ibkrPnlUsd != null && Number.isFinite(Number(b.ibkrPnlUsd));
+                const ratingClass = b.rating === "AAA" ? "aaa" : "";
+
+                return `
+                  <div class="bond-card" data-edit-bond="${b.id}">
+                    <div class="bond-card-top">
+                      <div>
+                        <div class="bond-name">${escapeHtml(b.name)}</div>
+                        <div class="bond-sub">
+                          <span>${escapeHtml(b.issuer)} · ${escapeHtml(b.country)} · ${escapeHtml(b.sector)}</span>
+                          <span class="tag tag-rating ${ratingClass}">${escapeHtml(b.rating)}</span>
+                          <span class="tag ${b.account === "individual" ? "tag-individual" : "tag-joint"}">${b.account}</span>
+                          ${isIbkrPnl ? `<span class="tag tag-rating" title="IBKR Flex 日终估值 ${escapeHtml(b.ibkrAsOf || "")}">IBKR ${escapeHtml((b.ibkrAsOf || "").slice(4, 8) || "已同步")}</span>` : ""}
+                        </div>
+                      </div>
+                      <div class="ledger-right num">
+                        <div style="font-size:14.5px;font-weight:800;color:var(--ink);">${fmtMoney(convertCurrency(b.marketValue, "USD", dispCurr), dispCurr, 0)}</div>
+                        <div style="font-size:11px;font-weight:600;color:${pnl >= 0 ? "var(--emerald)" : "var(--rose)"};">
+                          ${pnl >= 0 ? "+" : ""}$${fmtPlain(pnl, 0)} ${isIbkrPnl ? "IBKR盈亏" : "浮盈亏"}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div class="bond-metrics num">
+                      <div>
+                        <div class="bond-m-label">面值 / 买入价</div>
+                        <div class="bond-m-val">${b.unitsK}K @ ${Number(b.buyPrice).toFixed(2)}</div>
+                      </div>
+                      <div>
+                        <div class="bond-m-label">票息 / YTM</div>
+                        <div class="bond-m-val">${Number(b.couponRate).toFixed(2)}% / ${ytm.toFixed(2)}%</div>
+                      </div>
+                      <div>
+                        <div class="bond-m-label">年息 (派息率)</div>
+                        <div class="bond-m-val" style="color:var(--gold);">$${fmtPlain(annual, 0)} (${cy.toFixed(2)}%)</div>
+                      </div>
+                      <div>
+                        <div class="bond-m-label">派息月 / 到期</div>
+                        <div class="bond-m-val">${(b.payMonths || []).join(",")}月 · ${(b.maturity || "").slice(0, 7)}</div>
+                      </div>
+                    </div>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          </div>
+        ` : ""}
+      </div>
+    `;
+
+    // Bind Bond Events
+    container.querySelectorAll("[data-bond-filter]").forEach((card) => {
+      card.addEventListener("click", () => {
+        ui.bondAccountFilter = card.dataset.bondFilter;
+        renderBond();
+      });
+    });
+
+    container.querySelectorAll("[data-bond-sub]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        ui.bondSubView = btn.dataset.bondSub;
+        renderBond();
+      });
+    });
+
+    const sortSel = document.getElementById("bondSortSelect");
+    if (sortSel) {
+      sortSel.addEventListener("change", (e) => {
+        ui.bondSort = e.target.value;
+        renderBond();
+      });
+    }
+
+    document.getElementById("addBondBtn").addEventListener("click", () => openBondModal(null));
+    const bondSyncIbkrBtn = document.getElementById("bondSyncIbkrBtn");
+    if (bondSyncIbkrBtn) bondSyncIbkrBtn.addEventListener("click", () => syncIbkrLive({ silent: false, writeBackToSheet: true }));
+    container.querySelectorAll("[data-edit-bond]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const b = state.bonds.find((x) => x.id === el.dataset.editBond);
+        if (b) openBondModal(b);
+      });
+    });
+  }
+
+  // ---- Bond Modal ----
+  function openBondModal(bond) {
+    const isNew = !bond;
+    const b = bond || {
+      id: `b_${Date.now()}`,
+      account: "individual",
+      name: "",
+      issuer: "",
+      country: "美国",
+      sector: "银行",
+      rating: "A1",
+      couponRate: 5.0,
+      maturity: "2040-06-15",
+      unitsK: 100,
+      buyPrice: 100,
+      marketValue: 100000,
+      payMonths: [6, 12],
+      payDay: 15
+    };
+
+    openModal({
+      title: isNew ? "新增债券持仓" : `编辑债券 · ${b.name}`,
+      wide: true,
+      bodyHtml: `
+        <div class="form-row">
+          <div class="form-group">
+            <label class="form-label">产品名称</label>
+            <input type="text" class="form-input" id="bName" value="${escapeHtml(b.name)}" placeholder="例如: JPM Corp 5.299 Jul24'29" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">账户类型 (Individual / Joint)</label>
+            <select class="form-select" id="bAccount">
+              <option value="individual" ${b.account === "individual" ? "selected" : ""}>Individual 个人账户</option>
+              <option value="joint" ${b.account === "joint" ? "selected" : ""}>Joint 联名账户</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label class="form-label">发债公司</label>
+            <input type="text" class="form-input" id="bIssuer" value="${escapeHtml(b.issuer)}" placeholder="例如: 摩根大通" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">评级 / 国家 / 行业</label>
+            <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;">
+              <input type="text" class="form-input" id="bRating" value="${escapeHtml(b.rating)}" placeholder="AA2" />
+              <input type="text" class="form-input" id="bCountry" value="${escapeHtml(b.country)}" placeholder="美国" />
+              <input type="text" class="form-input" id="bSector" value="${escapeHtml(b.sector)}" placeholder="银行" />
+            </div>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label class="form-label">买入单位 (K = 千美元面值)</label>
+            <input type="number" step="1" class="form-input num" id="bUnitsK" value="${b.unitsK}" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">买入净价 (Price)</label>
+            <input type="number" step="0.0001" class="form-input num" id="bBuyPrice" value="${b.buyPrice}" />
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label class="form-label">票面利息 (%)</label>
+            <input type="number" step="0.001" class="form-input num" id="bCoupon" value="${b.couponRate}" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">当前市值 (USD)</label>
+            <input type="number" step="0.01" class="form-input num" id="bMv" value="${b.marketValue}" />
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label class="form-label">到期时间 (YYYY-MM-DD)</label>
+            <input type="date" class="form-input num" id="bMaturity" value="${escapeHtml(b.maturity)}" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">派息月份 (逗号分隔) 与 派息日</label>
+            <div style="display:grid;grid-template-columns:2fr 1fr;gap:6px;">
+              <input type="text" class="form-input num" id="bPayMonths" value="${(b.payMonths || []).join(",")}" placeholder="2,8" />
+              <input type="number" min="1" max="31" class="form-input num" id="bPayDay" value="${b.payDay || 15}" placeholder="日" />
+            </div>
+          </div>
+        </div>
+        <div class="calc-preview num" id="bondCalcPreview"></div>
+      `,
+      footerHtml: `
+        ${!isNew ? `<button class="btn btn-danger" id="bDelBtn" style="margin-right:auto;">删除持仓</button>` : ""}
+        <button class="btn btn-ghost" id="bCancelBtn">取消</button>
+        <button class="btn btn-primary" id="bSaveBtn">保存债券</button>
+      `,
+      onMount: () => {
+        function refreshPreview() {
+          const tmp = {
+            unitsK: Number(document.getElementById("bUnitsK").value) || 0,
+            buyPrice: Number(document.getElementById("bBuyPrice").value) || 0,
+            couponRate: Number(document.getElementById("bCoupon").value) || 0,
+            maturity: document.getElementById("bMaturity").value || "2040-01-01"
+          };
+          const cost = bondCostUsd(tmp);
+          const ann = bondAnnualCouponUsd(tmp);
+          const ytm = calcBondYTM(tmp);
+          document.getElementById("bondCalcPreview").textContent =
+            `买入成本: $${fmtPlain(cost, 2)} · 每年利息: $${fmtPlain(ann, 2)} · 派息率: ${cost > 0 ? ((ann / cost) * 100).toFixed(2) : "0.00"}% · 预估 YTM: ${ytm.toFixed(2)}%`;
+        }
+        ["bUnitsK", "bBuyPrice", "bCoupon", "bMaturity"].forEach((id) => {
+          document.getElementById(id).addEventListener("input", refreshPreview);
+        });
+        refreshPreview();
+
+        document.getElementById("bCancelBtn").addEventListener("click", closeModal);
+        if (!isNew) {
+          document.getElementById("bDelBtn").addEventListener("click", () => {
+            state.bonds = state.bonds.filter((x) => x.id !== b.id);
+            closeModal();
+            commitState(`已删除债券: ${b.name}`);
+          });
+        }
+        document.getElementById("bSaveBtn").addEventListener("click", () => {
+          const name = document.getElementById("bName").value.trim();
+          const issuer = document.getElementById("bIssuer").value.trim();
+          if (!name || !issuer) return showToast("请填写产品名与发债公司", "error");
+          const months = document.getElementById("bPayMonths").value
+            .split(/[,，\s]+/)
+            .map((x) => parseInt(x, 10))
+            .filter((n) => n >= 1 && n <= 12);
+
+          b.name = name;
+          b.account = document.getElementById("bAccount").value;
+          b.issuer = issuer;
+          b.rating = document.getElementById("bRating").value.trim() || "A";
+          b.country = document.getElementById("bCountry").value.trim() || "美国";
+          b.sector = document.getElementById("bSector").value.trim() || "银行";
+          b.unitsK = Number(document.getElementById("bUnitsK").value) || 0;
+          b.buyPrice = Number(document.getElementById("bBuyPrice").value) || 100;
+          b.couponRate = Number(document.getElementById("bCoupon").value) || 0;
+          b.marketValue = Number(document.getElementById("bMv").value) || 0;
+          // If user manually edits MV/cost, clear cached IBKR P&L so formula recalculates cleanly
+          delete b.ibkrPnlUsd;
+          b.maturity = document.getElementById("bMaturity").value || "2040-01-01";
+          b.payMonths = months.length ? months : [6, 12];
+          b.payDay = Math.min(31, Math.max(1, parseInt(document.getElementById("bPayDay").value, 10) || 15));
+
+          if (isNew) state.bonds.push(b);
+          closeModal();
+          commitState(`已保存债券: ${b.name}`);
+        });
+      }
+    });
+  }
+
+  // =========================================================================
+  // CLOUD STORAGE & LIVE FX MODAL
+  // =========================================================================
+  function updateCloudStatusPill(info = CloudEngine.getStatus()) {
+    const pill = document.getElementById("cloudStatusBtn");
+    const txt = document.getElementById("cloudStatusText");
+    pill.className = "cloud-pill";
+    if (info.status === "syncing") {
+      pill.classList.add("syncing");
+      txt.textContent = "云端同步中...";
+    } else if (info.status === "synced") {
+      pill.classList.add("synced");
+      txt.textContent = `已同步 ${info.lastSyncTime ? info.lastSyncTime.slice(0, 5) : ""}`;
+    } else if (info.status === "error") {
+      pill.classList.add("error");
+      txt.textContent = "同步异常";
+    } else {
+      pill.classList.add("local");
+      txt.textContent = info.configured && info.enabled ? `${CloudEngine.providerLabel(info.provider)}` : "云端储存";
+    }
+  }
+
+  CloudEngine.subscribe(updateCloudStatusPill);
+
+  function openCloudModal() {
+    let cfg = CloudEngine.loadConfig();
+
+    function renderCloudModalContent() {
+      const st = CloudEngine.getStatus();
+      const logs = CloudEngine.getLogs();
+
+      const providerFields = {
+        google_sheets: `
+          <div class="form-group">
+            <label class="form-label">Google Apps Script Web App URL（双向直连 Financial Analysis 表格）</label>
+            <input type="url" class="form-input" id="cfgGsEndpoint" value="${escapeHtml(cfg.gsEndpoint)}" placeholder="https://script.google.com/macros/s/AKfycb.../exec" />
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label class="form-label">私有访问密钥 (SYNC_TOKEN)</label>
+              <input type="password" class="form-input" id="cfgGsToken" value="${escapeHtml(cfg.gsToken)}" placeholder="与 Apps Script 中保持一致" />
+            </div>
+            <div class="form-group" style="display:flex;align-items:flex-end;">
+              <label class="switch-label" style="margin-bottom:8px;">
+                <input type="checkbox" class="switch-input" id="cfgGsSyncTabs" ${cfg.gsSyncReadableSheets ? "checked" : ""}/>
+                <span>双向写回原表格 (2026 / Asset / Bond)</span>
+              </label>
+            </div>
+          </div>
+          <div class="form-hint" style="margin-top:-6px;margin-bottom:12px;">
+            双向同步说明：升级 Apps Script 到最新 <code>apps-script-cloud-sync.gs (v2)</code> 并选择「管理部署 → 新版本」后，HTML 修改会实时写回真实工作表，在 Google Sheet 手动改数后点下方「从原表格拉取」或刷新即可同步回来。
+          </div>
+        `,
+        supabase: `
+          <div class="form-group">
+            <label class="form-label">Supabase Project URL</label>
+            <input type="url" class="form-input" id="cfgSbUrl" value="${escapeHtml(cfg.sbUrl)}" placeholder="https://xxxxxxxx.supabase.co" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">Supabase Anon / Publishable Key</label>
+            <input type="password" class="form-input" id="cfgSbKey" value="${escapeHtml(cfg.sbAnonKey)}" placeholder="eyJhbGciOi..." />
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label class="form-label">数据表名 (Table)</label>
+              <input type="text" class="form-input" id="cfgSbTable" value="${escapeHtml(cfg.sbTable)}" />
+            </div>
+            <div class="form-group">
+              <label class="form-label">记录主键 ID</label>
+              <input type="text" class="form-input" id="cfgSbRowId" value="${escapeHtml(cfg.sbRowId)}" />
+            </div>
+          </div>
+          <details style="margin-bottom:14px;">
+            <summary style="cursor:pointer;font-size:12px;font-weight:700;color:var(--accent);margin-bottom:8px;">查看建表 SQL 语句</summary>
+            <div style="display:flex;justify-content:flex-end;margin-bottom:6px;">
+              <button class="btn btn-sm btn-ghost" id="copySbSqlBtn" type="button">复制 SQL</button>
+            </div>
+            <div class="code-block">${escapeHtml(CloudEngine.SUPABASE_SQL_SNIPPET)}</div>
+          </details>
+        `,
+        firebase: `
+          <div class="form-group">
+            <label class="form-label">Firebase Realtime Database URL</label>
+            <input type="url" class="form-input" id="cfgFbUrl" value="${escapeHtml(cfg.fbUrl)}" placeholder="https://your-project-default-rtdb.asia-southeast1.firebasedatabase.app" />
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label class="form-label">存储路径</label>
+              <input type="text" class="form-input" id="cfgFbPath" value="${escapeHtml(cfg.fbPath)}" />
+            </div>
+            <div class="form-group">
+              <label class="form-label">Auth Token (可选)</label>
+              <input type="password" class="form-input" id="cfgFbAuth" value="${escapeHtml(cfg.fbAuth)}" placeholder="可选认证令牌" />
+            </div>
+          </div>
+        `,
+        github_gist: `
+          <div class="form-row">
+            <div class="form-group">
+              <label class="form-label">Private Gist ID</label>
+              <input type="text" class="form-input" id="cfgGistId" value="${escapeHtml(cfg.gistId)}" placeholder="例如: 8a9b7c..." />
+            </div>
+            <div class="form-group">
+              <label class="form-label">GitHub Personal Access Token (gist 权限)</label>
+              <input type="password" class="form-input" id="cfgGistToken" value="${escapeHtml(cfg.gistToken)}" placeholder="ghp_..." />
+            </div>
+          </div>
+        `
+      };
+
+      openModal({
+        title: "云端联网储存与实时同步",
+        wide: true,
+        bodyHtml: `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 14px;border-radius:12px;background:var(--surface-subtle);border:1px solid var(--border);margin-bottom:14px;flex-wrap:wrap;">
+            <div>
+              <div style="font-size:13px;font-weight:700;color:var(--ink);">
+                当前状态：${st.status === "synced" ? "已连接云端并同步" : st.status === "error" ? `同步失败 (${escapeHtml(st.lastError)})` : "本地离线缓存模式"}
+              </div>
+              <div style="font-size:11.5px;color:var(--ink-muted);">
+                实时汇率：USD/HKD ${getFx().USDHKD.toFixed(4)} · USD/EUR ${getFx().USDEUR.toFixed(4)} · ${escapeHtml(getFx().updatedAt || "")}
+              </div>
+            </div>
+            <button class="btn btn-sm btn-ghost" id="refreshLiveFxBtn" type="button">刷新联网实时汇率</button>
+          </div>
+
+          <div class="form-label">选择私有云端储存后端（财务隐私数据仅存您自己的云端账户）</div>
+          <div class="provider-grid">
+            ${[
+              { id: "google_sheets", title: "Google Sheets 直连", badge: "推荐", desc: "直接存入您现有的 Financial Analysis 表格" },
+              { id: "supabase", title: "Supabase 数据库", badge: "Postgres", desc: "REST API 实时读写云端 JSONB 记录" },
+              { id: "firebase", title: "Firebase RTDB", badge: "Google", desc: "轻量级实时云端 JSON 数据库" },
+              { id: "github_gist", title: "GitHub Private Gist", badge: "极简", desc: "私有 Gist 版本化云端加密备份" }
+            ].map((p) => `
+              <button type="button" class="provider-card ${cfg.provider === p.id ? "active" : ""}" data-pick-provider="${p.id}">
+                <div class="provider-card-title">
+                  <span>${p.title}</span>
+                  <span class="tag ${p.id === "google_sheets" ? "tag-individual" : "tag-rating"}">${p.badge}</span>
+                </div>
+                <div class="provider-card-desc">${p.desc}</div>
+              </button>
+            `).join("")}
+          </div>
+
+          ${providerFields[cfg.provider] || ""}
+
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;flex-wrap:wrap;">
+            <label class="switch-label">
+              <input type="checkbox" class="switch-input" id="cfgEnabled" ${cfg.enabled ? "checked" : ""}/>
+              <span>启用云端联网储存</span>
+            </label>
+            <label class="switch-label">
+              <input type="checkbox" class="switch-input" id="cfgAutoSync" ${cfg.autoSync ? "checked" : ""}/>
+              <span>每次编辑后自动同步云端</span>
+            </label>
+          </div>
+
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px;">
+            <button class="btn btn-accent" id="cloudPushBtn" type="button">上传至云端 (双向写回)</button>
+            <button class="btn btn-ghost" id="cloudPullBtn" type="button">拉取云端</button>
+            ${cfg.provider === "google_sheets" ? `<button class="btn btn-ghost" id="cloudPullSheetBtn" type="button" title="直接读取 Google Sheet 2026/2025/Asset/Bond 真实工作表合并到 HTML">从原表格拉取最新</button>` : ""}
+          </div>
+
+          <!-- IBKR Flex Read-Only Portfolio Sync -->
+          <details style="margin-bottom:14px;padding:10px 12px;border-radius:12px;background:var(--surface-subtle);border:1px solid var(--border);">
+            <summary style="cursor:pointer;font-size:12.5px;font-weight:700;color:var(--ink);">IBKR 持仓同步 (Flex Web Service 只读直连)</summary>
+            <div style="margin-top:10px;">
+              <div class="form-hint" style="margin-top:0;margin-bottom:10px;">
+                在 IBKR Client Portal → 业绩与报告 → Flex 查询中创建含「未平仓头寸 + 资产净值」的 XML 查询并启用 Flex Web Service（只读无交易权限，Token 有效期 1 年）。
+              </div>
+              <div class="form-row">
+                <div class="form-group">
+                  <label class="form-label">IBKR Flex Token</label>
+                  <input type="password" class="form-input" id="cfgIbkrToken" value="${escapeHtml(cfg.ibkrToken || "")}" placeholder="24位数字 Token" />
+                </div>
+                <div class="form-group">
+                  <label class="form-label">Flex Query ID（多账户用逗号分隔）</label>
+                  <input type="text" class="form-input num" id="cfgIbkrQueryIds" value="${escapeHtml(cfg.ibkrQueryIds || "")}" placeholder="例如: 1029384,1029385" />
+                </div>
+              </div>
+              <button class="btn btn-sm btn-primary" id="syncIbkrNowBtn" type="button">一键拉取 IBKR 持仓并更新市值</button>
+              ${state.ibkrLastReport ? `
+                <div style="margin-top:10px;padding:8px 10px;border-radius:8px;background:#fff;border:1px solid var(--border);font-size:11.5px;">
+                  <div style="font-weight:700;color:var(--ink);margin-bottom:4px;">
+                    最近同步：${escapeHtml(state.ibkrLastReport.asOfDate)} · 账户 [${escapeHtml((state.ibkrLastReport.accounts || []).join(", "))}] · 匹配债券 ${state.ibkrLastReport.matchedCount} / ${state.bonds.length} 支
+                  </div>
+                  <div class="num" style="color:var(--ink-secondary);">
+                    IBKR 债券市值 $${fmtPlain(state.ibkrLastReport.totalBondUsd, 2)} · IBKR 债券总盈亏 $${fmtPlain(state.ibkrLastReport.totalBondPnlUsd, 2)} · NAV $${fmtPlain(state.ibkrLastReport.totalNavUsd, 2)}
+                  </div>
+                  ${state.ibkrLastReport.unmatched && state.ibkrLastReport.unmatched.length ? `
+                    <div style="margin-top:4px;color:var(--gold);">
+                      未匹配债券 (${state.ibkrLastReport.unmatched.length})：${escapeHtml(state.ibkrLastReport.unmatched.join("；"))}
+                    </div>
+                  ` : `<div style="margin-top:3px;color:var(--emerald);">全部 IBKR 债券持仓已成功匹配（Flex 为前一日收盘官方估值，盘中实时价会有少量点差）。</div>`}
+                </div>
+              ` : ""}
+            </div>
+          </details>
+
+          <!-- Native Mobile App (PWA) Install Guide -->
+          <div style="padding:10px 12px;border-radius:12px;background:var(--accent-soft);border:1px solid rgba(37,99,235,0.16);margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <div style="min-width:0;flex:1;">
+              <div style="font-size:12.5px;font-weight:700;color:#1e3a8a;">添加到手机主屏幕（原生 App 体验）</div>
+              <div style="font-size:11px;color:#1e40af;margin-top:2px;">
+                iPhone：Safari 打开网址 → 底部「分享」→「添加到主屏幕」；Android：Chrome 右上角「安装应用」。支持离线缓存与全屏沉浸式使用。
+              </div>
+            </div>
+            ${deferredPwaPrompt ? `<button class="btn btn-sm btn-accent" id="installPwaBtn" type="button">立即安装 App</button>` : ""}
+          </div>
+
+          <div style="padding-top:12px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+            <span style="font-size:12px;font-weight:700;color:var(--ink-secondary);">安全锁定与备份</span>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button class="btn btn-sm btn-ghost" id="lockDeviceBtn" type="button">锁定本设备</button>
+              <button class="btn btn-sm btn-ghost" id="exportJsonBtn" type="button">导出 JSON</button>
+              <label class="btn btn-sm btn-ghost" style="cursor:pointer;">
+                导入 JSON
+                <input type="file" id="importJsonInput" accept=".json" style="display:none;"/>
+              </label>
+              <button class="btn btn-sm btn-danger" id="resetSheetDataBtn" type="button">清空本地缓存</button>
+            </div>
+          </div>
+
+          ${logs.length ? `
+            <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
+              <div style="font-size:11.5px;font-weight:700;color:var(--ink-muted);margin-bottom:6px;">最近同步日志</div>
+              <div style="max-height:110px;overflow-y:auto;font-size:11.5px;display:flex;flex-direction:column;gap:4px;">
+                ${logs.slice(0, 8).map((l) => `
+                  <div style="color:${l.type === "err" ? "var(--rose)" : "var(--ink-secondary)"};">
+                    <span class="num" style="color:var(--ink-faint);margin-right:6px;">[${escapeHtml(l.time)}]</span>
+                    ${escapeHtml(l.message)}
+                  </div>
+                `).join("")}
+              </div>
+            </div>
+          ` : ""}
+        `,
+        footerHtml: `
+          <button class="btn btn-ghost" id="cloudCloseBtn">关闭</button>
+          <button class="btn btn-primary" id="cloudSaveOnlyBtn">保存设置</button>
+        `,
+        onMount: () => {
+          function readFormIntoCfg() {
+            cfg.enabled = document.getElementById("cfgEnabled").checked;
+            cfg.autoSync = document.getElementById("cfgAutoSync").checked;
+            if (cfg.provider === "google_sheets") {
+              cfg.gsEndpoint = document.getElementById("cfgGsEndpoint").value.trim();
+              cfg.gsToken = document.getElementById("cfgGsToken").value.trim();
+              cfg.gsSyncReadableSheets = document.getElementById("cfgGsSyncTabs").checked;
+            } else if (cfg.provider === "supabase") {
+              cfg.sbUrl = document.getElementById("cfgSbUrl").value.trim();
+              cfg.sbAnonKey = document.getElementById("cfgSbKey").value.trim();
+              cfg.sbTable = document.getElementById("cfgSbTable").value.trim() || "financial_snapshots";
+              cfg.sbRowId = document.getElementById("cfgSbRowId").value.trim() || "primary_portfolio";
+            } else if (cfg.provider === "firebase") {
+              cfg.fbUrl = document.getElementById("cfgFbUrl").value.trim();
+              cfg.fbPath = document.getElementById("cfgFbPath").value.trim() || "financial_analysis";
+              cfg.fbAuth = document.getElementById("cfgFbAuth").value.trim();
+            } else if (cfg.provider === "github_gist") {
+              cfg.gistId = document.getElementById("cfgGistId").value.trim();
+              cfg.gistToken = document.getElementById("cfgGistToken").value.trim();
+            }
+            const ibTok = document.getElementById("cfgIbkrToken");
+            const ibQid = document.getElementById("cfgIbkrQueryIds");
+            if (ibTok) cfg.ibkrToken = ibTok.value.trim();
+            if (ibQid) cfg.ibkrQueryIds = ibQid.value.trim();
+            return CloudEngine.saveConfig(cfg);
+          }
+
+          document.querySelectorAll("[data-pick-provider]").forEach((btn) => {
+            btn.addEventListener("click", () => {
+              readFormIntoCfg();
+              cfg.provider = btn.dataset.pickProvider;
+              CloudEngine.saveConfig(cfg);
+              renderCloudModalContent();
+            });
+          });
+
+          const copyGs = document.getElementById("copyGsCodeBtn");
+          if (copyGs) copyGs.addEventListener("click", () => {
+            navigator.clipboard.writeText(CloudEngine.APPS_SCRIPT_SNIPPET)
+              .then(() => showToast("已复制 Apps Script 代码", "success"))
+              .catch(() => showToast("请手动选中代码复制", "error"));
+          });
+
+          const copySql = document.getElementById("copySbSqlBtn");
+          if (copySql) copySql.addEventListener("click", () => {
+            navigator.clipboard.writeText(CloudEngine.SUPABASE_SQL_SNIPPET)
+              .then(() => showToast("已复制 Supabase SQL", "success"))
+              .catch(() => showToast("请手动选中复制", "error"));
+          });
+
+          document.getElementById("refreshLiveFxBtn").addEventListener("click", async () => {
+            try {
+              const btn = document.getElementById("refreshLiveFxBtn");
+              btn.textContent = "更新中...";
+              btn.disabled = true;
+              const liveFx = await CloudEngine.fetchLiveFxRates();
+              state.fx = liveFx;
+              commitState(`汇率已更新: USD/HKD ${liveFx.USDHKD.toFixed(4)}`);
+              renderCloudModalContent();
+            } catch (err) {
+              showToast(`汇率更新失败: ${err.message}`, "error");
+              renderCloudModalContent();
+            }
+          });
+
+          document.getElementById("cloudPushBtn").addEventListener("click", async () => {
+            cfg.enabled = true;
+            document.getElementById("cfgEnabled").checked = true;
+            const saved = readFormIntoCfg();
+            try {
+              await CloudEngine.pushToCloud(state, saved);
+              showToast("已成功同步至云端！", "success");
+              renderCloudModalContent();
+            } catch (err) {
+              showToast(err.message, "error");
+              renderCloudModalContent();
+            }
+          });
+
+          document.getElementById("cloudPullBtn").addEventListener("click", async () => {
+            const saved = readFormIntoCfg();
+            try {
+              const remote = await CloudEngine.pullFromCloud(saved, "smart");
+              if (remote && remote.flow && remote.asset && remote.bonds) {
+                applyRemoteStatePreservingIbkr(remote);
+                showToast("已拉取云端数据（IBKR 实时项保持接口直连）", "success");
+              } else {
+                showToast("云端尚无数据，可先点击上传初始化", "");
+              }
+              renderCloudModalContent();
+            } catch (err) {
+              showToast(err.message, "error");
+              renderCloudModalContent();
+            }
+          });
+
+          const pullSheetBtn = document.getElementById("cloudPullSheetBtn");
+          if (pullSheetBtn) {
+            pullSheetBtn.addEventListener("click", async () => {
+              const saved = readFormIntoCfg();
+              try {
+                const remote = await CloudEngine.pullFromCloud(saved, "from_sheet");
+                if (remote && remote.flow && remote.asset && remote.bonds) {
+                  applyRemoteStatePreservingIbkr(remote);
+                  showToast("已从 Google Sheet 合并非 IBKR 账目，IBKR 将直连接口刷新", "success");
+                  if (isIbkrConfigured()) {
+                    await syncIbkrLive({ silent: true, writeBackToSheet: false });
+                  }
+                }
+                renderCloudModalContent();
+              } catch (err) {
+                showToast(err.message, "error");
+                renderCloudModalContent();
+              }
+            });
+          }
+
+          const syncIbkrBtn = document.getElementById("syncIbkrNowBtn");
+          if (syncIbkrBtn) {
+            syncIbkrBtn.addEventListener("click", async () => {
+              readFormIntoCfg();
+              syncIbkrBtn.disabled = true;
+              syncIbkrBtn.textContent = "正在连接 IBKR Flex...";
+              await syncIbkrLive({ silent: false, writeBackToSheet: true });
+              renderCloudModalContent();
+            });
+          }
+
+          const lockBtn = document.getElementById("lockDeviceBtn");
+          if (lockBtn) {
+            lockBtn.addEventListener("click", () => {
+              if (confirm("锁定后下次打开本设备需重新输入访问密钥，确定锁定吗？")) {
+                WealthAuth.lockDevice();
+              }
+            });
+          }
+
+          const installBtn = document.getElementById("installPwaBtn");
+          if (installBtn && deferredPwaPrompt) {
+            installBtn.addEventListener("click", async () => {
+              deferredPwaPrompt.prompt();
+              await deferredPwaPrompt.userChoice;
+              deferredPwaPrompt = null;
+              renderCloudModalContent();
+            });
+          }
+
+          document.getElementById("exportJsonBtn").addEventListener("click", () => {
+            const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = `financial-analysis-backup-${new Date().toISOString().slice(0, 10)}.json`;
+            a.click();
+            URL.revokeObjectURL(url);
+            showToast("已导出 JSON 备份文件", "success");
+          });
+
+          document.getElementById("importJsonInput").addEventListener("change", (e) => {
+            const file = e.target.files[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = () => {
+              try {
+                const parsed = JSON.parse(reader.result);
+                if (!parsed.flow || !parsed.asset || !parsed.bonds) {
+                  throw new Error("备份文件结构无效");
+                }
+                state = parsed;
+                commitState("已成功导入 JSON 数据");
+                closeModal();
+              } catch (err) {
+                showToast(`导入失败: ${err.message}`, "error");
+              }
+            };
+            reader.readAsText(file);
+          });
+
+          document.getElementById("resetSheetDataBtn").addEventListener("click", () => {
+            if (!confirm("确定重置为最初从 Google Sheet 导入的基准数据吗？未同步的本地修改将被覆盖。")) return;
+            state = CloudEngine.resetLocalData();
+            ui.flowYear = state.flow.yearsOrder[0];
+            ui.flowMonthIdx = state.flow.years[ui.flowYear].months.length - 1;
+            renderAll();
+            showToast("已恢复原表格初始数据", "success");
+            closeModal();
+          });
+
+          document.getElementById("cloudCloseBtn").addEventListener("click", closeModal);
+          document.getElementById("cloudSaveOnlyBtn").addEventListener("click", () => {
+            readFormIntoCfg();
+            closeModal();
+            showToast("云端储存设置已保存", "success");
+          });
+        }
+      });
+    }
+
+    renderCloudModalContent();
+  }
+
+  // =========================================================================
+  // Global Shell Wiring & Render Orchestration
+  // =========================================================================
+  function switchTab(tab) {
+    ui.activeTab = tab;
+    document.querySelectorAll(".tab-panel").forEach((el) => el.classList.remove("active"));
+    document.getElementById(`panel-${tab}`).classList.add("active");
+    document.querySelectorAll(".nav-item").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.tab === tab);
+    });
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    const mainEl = document.querySelector(".main-content");
+    if (mainEl) mainEl.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function renderHeader() {
+    const fx = getFx();
+    document.getElementById("fxRateCaption").textContent =
+      `Financial Analysis · USD/HKD ${fx.USDHKD.toFixed(4)}`;
+    document.querySelectorAll(".currency-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.currency === state.settings.displayCurrency);
+    });
+    updateCloudStatusPill();
+  }
+
+  function renderNewDeviceBanner() {
+    const el = document.getElementById("newDeviceBanner");
+    if (!el) return;
+    const cfg = CloudEngine.loadConfig();
+    const isEmptyPortfolio = (!state.bonds || state.bonds.length === 0) && !CloudEngine.isConfigured(cfg);
+    if (!isEmptyPortfolio) {
+      el.innerHTML = "";
+      return;
+    }
+    el.innerHTML = `
+      <div class="new-device-banner">
+        <div>
+          <div style="font-size:13px;font-weight:700;color:#1e3a8a;">新设备已通过密钥校验 · 请连接您的私有云端数据</div>
+          <div style="font-size:11.5px;color:#1e40af;margin-top:2px;">为保护隐私，代码库不含个人财务数据。填入您的 Google Apps Script 链接、SYNC_TOKEN 及 IBKR 密钥即可一键恢复全部实时账目。</div>
+        </div>
+        <button class="btn btn-sm btn-accent" id="bannerConnectCloudBtn">立即配置云端连接</button>
+      </div>
+    `;
+    const btn = document.getElementById("bannerConnectCloudBtn");
+    if (btn) btn.addEventListener("click", openCloudModal);
+  }
+
+  function renderAll() {
+    renderHeader();
+    renderNewDeviceBanner();
+    renderFlow();
+    renderAsset();
+    renderBond();
+  }
+
+  function bootApp() {
+    // Bottom nav clicks
+    document.querySelectorAll(".nav-item").forEach((btn) => {
+      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    });
+
+    // Currency switcher
+    document.querySelectorAll(".currency-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.settings.displayCurrency = btn.dataset.currency;
+        commitState();
+      });
+    });
+
+    // Cloud status button
+    document.getElementById("cloudStatusBtn").addEventListener("click", openCloudModal);
+
+    // Mobile preview toggle
+    document.getElementById("mobilePreviewToggle").addEventListener("click", () => {
+      ui.mobilePreview = !ui.mobilePreview;
+      document.body.classList.toggle("mobile-preview", ui.mobilePreview);
+      document.getElementById("mobilePreviewToggle").classList.toggle("active", ui.mobilePreview);
+    });
+
+    // Initial render
+    renderAll();
+
+    // Startup sync: 1) pull non-IBKR cloud state, 2) auto-refresh IBKR direct API & write back to Google Sheet
+    (async function initCloudAndIbkrOnBoot() {
+      const cfg = CloudEngine.loadConfig();
+      if (cfg.enabled && CloudEngine.isConfigured(cfg)) {
+        try {
+          const remote = await CloudEngine.pullFromCloud(cfg, "smart");
+          if (remote && remote.updatedAt && (!state.updatedAt || remote.updatedAt > state.updatedAt || (!state.bonds.length && remote.bonds && remote.bonds.length))) {
+            applyRemoteStatePreservingIbkr(remote);
+            showToast("已从云端自动同步财务数据", "success");
+          }
+        } catch {
+          // Reflected in cloud status pill
+        }
+      }
+      // Always refresh Flow IBKR & Bond Portfolio MV directly from IBKR API on launch (do NOT rely on Google Sheet)
+      if (isIbkrConfigured()) {
+        await syncIbkrLive({ silent: true, writeBackToSheet: true });
+      }
+    })();
+  }
+
+  // Gate entire app behind one-time per-device access token verification
+  WealthAuth.ensureUnlocked(bootApp);
+})();

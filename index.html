@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="WealthFlow" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <title>WealthFlow · Financial Analysis</title>
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Device Access Token Gate (Required Once Per New Device) -->
+  <div id="authLockOverlay" class="auth-overlay" style="display:none;">
+    <div class="auth-card">
+      <div class="auth-logo">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
+          <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+        </svg>
+      </div>
+      <div class="auth-title">WealthFlow · 私密访问校验</div>
+      <div class="auth-subtitle">
+        为保护您的个人财务隐私，每台新设备首次打开需校验访问密钥。<br/>校验通过后将在本设备持久记住，无需重复输入。
+      </div>
+      <div class="auth-input-wrap">
+        <input type="password" id="authTokenInput" class="form-input auth-input" placeholder="请输入设备访问密钥 (Token)" autocomplete="current-password" />
+        <button type="button" id="authToggleVis" class="auth-vis-btn">显示</button>
+      </div>
+      <div id="authErrorMsg" class="auth-error"></div>
+      <button type="button" id="authUnlockBtn" class="btn btn-primary auth-submit-btn">验证并解锁本设备</button>
+      <div class="auth-foot">本地哈希校验 · 密钥绝不明文存储或上传</div>
+    </div>
+  </div>
+
+  <div class="app-shell" id="appShell" style="visibility:hidden;">
+    <!-- Top Header -->
+    <header class="top-header">
+      <div class="top-header-inner">
+        <div class="brand-group">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2L2 7l10 5 10-5-10-5z"/>
+              <path d="M2 17l10 5 10-5"/>
+              <path d="M2 12l10 5 10-5"/>
+            </svg>
+          </div>
+          <div>
+            <div class="brand-title">WealthFlow</div>
+            <div class="brand-sub" id="fxRateCaption">Financial Analysis · USD/HKD 7.8000</div>
+          </div>
+        </div>
+
+        <div class="header-actions">
+          <div class="currency-switcher" role="group" aria-label="显示币种">
+            <button class="currency-btn active" data-currency="HKD">HKD</button>
+            <button class="currency-btn" data-currency="USD">USD</button>
+            <button class="currency-btn" data-currency="EUR">EUR</button>
+          </div>
+
+          <button class="cloud-pill local" id="cloudStatusBtn" title="云端双向储存、IBKR接口直连与设备安全">
+            <span class="cloud-dot"></span>
+            <span id="cloudStatusText">云端储存</span>
+          </button>
+
+          <button class="icon-btn hide-on-mobile" id="mobilePreviewToggle" title="切换手机/桌面原型视图">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="6" y="2" width="12" height="20" rx="2"/>
+              <line x1="12" y1="18" x2="12.01" y2="18"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Tab Panels -->
+    <main class="main-content">
+      <div id="newDeviceBanner"></div>
+      <section id="panel-flow" class="tab-panel active"></section>
+      <section id="panel-asset" class="tab-panel"></section>
+      <section id="panel-bond" class="tab-panel"></section>
+    </main>
+
+    <!-- Fixed 3-Module Bottom Navigation Bar (Icon + English Title Only) -->
+    <div class="bottom-nav-wrap">
+      <nav class="bottom-nav" aria-label="Primary Navigation">
+        <button class="nav-item active" data-tab="flow">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/>
+            <polyline points="16 7 22 7 22 13"/>
+          </svg>
+          <span class="nav-label">Flow</span>
+        </button>
+
+        <button class="nav-item" data-tab="asset">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21.21 15.89A10 10 0 1 1 8 2.83"/>
+            <path d="M22 12A10 10 0 0 0 12 2v10z"/>
+          </svg>
+          <span class="nav-label">Asset</span>
+        </button>
+
+        <button class="nav-item" data-tab="bond">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="5" width="20" height="14" rx="2"/>
+            <line x1="2" y1="10" x2="22" y2="10"/>
+            <path d="M7 15h4"/>
+          </svg>
+          <span class="nav-label">Bond</span>
+        </button>
+      </nav>
+    </div>
+  </div>
+
+  <!-- Universal Modal Container -->
+  <div class="modal-backdrop" id="modalBackdrop">
+    <div class="modal-card" id="modalCard">
+      <div class="modal-header">
+        <div class="modal-title" id="modalTitle">编辑</div>
+        <button class="icon-btn" id="modalCloseBtn" aria-label="关闭">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18"/>
+            <line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body" id="modalBody"></div>
+      <div class="modal-footer" id="modalFooter"></div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script src="auth.js"></script>
+  <script src="icons.js"></script>
+  <script src="data.js"></script>
+  <script src="cloud.js"></script>
+  <script src="app.js"></script>
+  <script>
+    if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")) {
+      window.addEventListener("load", () => {
+        navigator.serviceWorker.register("./sw.js").catch(() => {});
+      });
+    }
+  </script>
+</body>
+</html>
