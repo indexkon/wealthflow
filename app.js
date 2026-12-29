@@ -290,6 +290,34 @@
     return targets;
   }
 
+  function parseFlowMonthNum(label) {
+    const s = String(label || "").trim().toLowerCase();
+    const names = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    for (let i = 0; i < names.length; i++) {
+      if (s.startsWith(names[i])) return i + 1;
+    }
+    const m = s.match(/^(\d{1,2})\s*月?$/);
+    if (m) {
+      const n = parseInt(m[1], 10);
+      if (n >= 1 && n <= 12) return n;
+    }
+    return 0;
+  }
+
+  function isPastFlowMonth(yrKey, yrObj, mIdx) {
+    const yNum = parseInt(yrKey, 10);
+    if (!Number.isFinite(yNum)) return false;
+    const now = new Date();
+    const curY = now.getFullYear();
+    const curM = now.getMonth() + 1; // 1..12
+    if (yNum < curY) return true;
+    if (yNum > curY) return false;
+    const mLabel = yrObj && Array.isArray(yrObj.months) ? yrObj.months[mIdx] : "";
+    const mNum = parseFlowMonthNum(mLabel);
+    if (mNum > 0) return mNum < curM;
+    return false;
+  }
+
   function formatIbkrDateShort(asOfDate) {
     const s = String(asOfDate || "").replace(/[^0-9]/g, "");
     if (s.length >= 8) return `${s.slice(4, 6)}/${s.slice(6, 8)}`;
@@ -769,8 +797,9 @@
         : getDefaultLiveIbkrTargets();
       candidateTargets.forEach((t) => {
         const yObj = state.flow.years[t.year];
+        if (!yObj || isPastFlowMonth(t.year, yObj, t.monthIdx)) return;
         const acct = findIbkrAccount(yObj);
-        if (!yObj || !acct || !yObj.balances || !yObj.balances[acct.id]) return;
+        if (!acct || !yObj.balances || !yObj.balances[acct.id]) return;
         const val = yObj.balances[acct.id][t.monthIdx];
         const form = yObj.balanceFormulas ? yObj.balanceFormulas[`${acct.id}:${t.monthIdx}`] : null;
         if (val != null && Number(val) > 0) {
@@ -820,6 +849,13 @@
         openCloudModal();
       }
       return null;
+    }
+    if (targetYear != null && targetMonthIdx != null) {
+      const tYrObj = state.flow && state.flow.years && state.flow.years[String(targetYear)];
+      if (isPastFlowMonth(targetYear, tYrObj, Number(targetMonthIdx))) {
+        if (!silent) showToast("历史月份不支持实时拉取 IBKR 净值，请前往 Google Sheet 修改", "");
+        return null;
+      }
     }
     if (ibkrSyncInFlight) return null;
     ibkrSyncInFlight = true;
@@ -930,6 +966,7 @@
           const yObj = state.flow.years && state.flow.years[t.year];
           const ibkrAcct = findIbkrAccount(yObj);
           if (!yObj || !ibkrAcct || t.monthIdx < 0 || t.monthIdx >= yObj.months.length) return;
+          if (isPastFlowMonth(t.year, yObj, t.monthIdx)) return;
           if (!yObj.balances[ibkrAcct.id]) yObj.balances[ibkrAcct.id] = new Array(yObj.months.length).fill(0);
           yObj.balances[ibkrAcct.id][t.monthIdx] = navHkd;
           yObj.balanceFormulas = yObj.balanceFormulas || {};
@@ -1172,13 +1209,16 @@
       .filter((x) => x.text);
 
     const hideZero = Boolean(state.settings.hideZeroFlowAccounts);
+    const isPastMonth = isPastFlowMonth(yrKey, yr, mIdx);
     const calTarget = getCalendarFlowTarget();
-    const isLiveFlowMonth = (calTarget && calTarget.year === yrKey && calTarget.monthIdx === mIdx)
-      || (yrKey === state.flow.yearsOrder[0] && mIdx === yr.months.length - 1);
+    const isLiveFlowMonth = !isPastMonth && (
+      (calTarget && calTarget.year === yrKey && calTarget.monthIdx === mIdx)
+      || (yrKey === state.flow.yearsOrder[0] && mIdx === yr.months.length - 1)
+    );
     const syncedIbkrSet = new Set(
       ((state.ibkrLastReport && state.ibkrLastReport.flowTargets) || []).map((t) => `${t.year}:${t.monthIdx}`)
     );
-    const isSyncedIbkrCell = isLiveFlowMonth || syncedIbkrSet.has(`${yrKey}:${mIdx}`);
+    const isSyncedIbkrCell = !isPastMonth && (isLiveFlowMonth || syncedIbkrSet.has(`${yrKey}:${mIdx}`));
     const visibleBankAccts = yr.bankAccounts.filter((a) =>
       !hideZero || (Number((yr.balances[a.id] || [])[mIdx]) || 0) !== 0 || (isIbkrAccount(a) && isLiveFlowMonth)
     );
@@ -1300,14 +1340,20 @@
           </div>
         ` : ""}
 
+        ${isPastMonth ? `
+          <div class="past-lock-banner">
+            <span>历史月份 (${escapeHtml(yrKey)} ${escapeHtml(monthLabel)}) 已锁定只读 · 如需更改金额请前往 Google Sheet</span>
+          </div>
+        ` : ""}
+
         <!-- Bank & Credit Card Two-Column Split -->
         <div class="split-layout">
           <!-- Bank & Brokerage Balances -->
           <div class="card">
             <div class="card-header">
-              <div class="card-title">账户结余</div>
+              <div class="card-title">账户结余${isPastMonth ? ` <span class="tag tag-rating">只读</span>` : ""}</div>
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                <button class="btn btn-sm btn-ghost" id="flowSyncIbkrBtn" ${ibkrSyncInFlight ? "disabled" : ""}>${ibkrSyncInFlight ? "同步中" : "同步IBKR"}</button>
+                ${!isPastMonth ? `<button class="btn btn-sm btn-ghost" id="flowSyncIbkrBtn" ${ibkrSyncInFlight ? "disabled" : ""}>${ibkrSyncInFlight ? "同步中" : "同步IBKR"}</button>` : ""}
                 <label class="switch-label" style="color:var(--ink-muted);">
                   <input type="checkbox" class="switch-input" id="hideZeroAccountsToggle" ${hideZero ? "checked" : ""}/>
                   <span>隐藏0</span>
@@ -1333,13 +1379,13 @@
                   : "";
 
                 return `
-                  <div class="ledger-row ${valHkd === 0 ? "zero-row" : ""}" data-edit-balance="${acct.id}">
+                  <div class="ledger-row ${valHkd === 0 ? "zero-row" : ""} ${isPastMonth ? "locked-row" : ""}" data-edit-balance="${acct.id}">
                     <div class="ledger-left">
                       ${BankIcons.renderHtml(acct.name, acct.id, acct.category === "broker" ? "broker" : "bank")}
                       <div style="min-width:0;flex:1;">
                         <div class="ledger-name">
                           <span>${escapeHtml(acct.name)}</span>
-                          ${isIbkrRow ? `
+                          ${isIbkrRow && !isPastMonth ? `
                             <button type="button" class="inline-sync-btn ${ibkrSyncInFlight ? "spinning" : ""}" data-flow-ibkr-sync title="${acctNavTip ? `${acctNavTip} · ` : ""}点击拉取 IBKR 实时总净值到 ${escapeHtml(yrKey)} ${escapeHtml(monthLabel)}" ${ibkrSyncInFlight ? "disabled" : ""}>
                               <span class="sync-glyph">↻</span>
                               <span>${ibkrSyncInFlight ? "拉取中" : "实时净值"}</span>
@@ -1372,7 +1418,7 @@
           <div class="card">
             <div class="card-header">
               <div>
-                <div class="card-title">信用卡账单</div>
+                <div class="card-title">信用卡账单${isPastMonth ? ` <span class="tag tag-rating">只读</span>` : ""}</div>
                 <div class="card-subtitle">
                   合计 <strong class="num" style="color:var(--rose);">${fmtMoney(fromHkd(curCardHkd, dispCurr), dispCurr, 0)}</strong>
                 </div>
@@ -1391,7 +1437,7 @@
                 const subItems = (yr.cardSubItems || {})[key] || [];
 
                 return `
-                  <div class="ledger-row ${valHkd === 0 ? "zero-row" : ""}" data-edit-card="${cc.id}">
+                  <div class="ledger-row ${valHkd === 0 ? "zero-row" : ""} ${isPastMonth ? "locked-row" : ""}" data-edit-card="${cc.id}">
                     <div class="ledger-left">
                       ${BankIcons.renderHtml(cc.name, cc.id, "card")}
                       <div style="min-width:0;flex:1;">
@@ -1434,7 +1480,7 @@
           <div class="card-header">
             <div>
               <div class="card-title">${escapeHtml(yrKey)} 全年现金流与信用卡全景矩阵 (最新月份居左 · HKD)</div>
-              <div class="card-subtitle">点击任意单元格即可直接修改金额、添加子卡分项或月度 Comment</div>
+              <div class="card-subtitle">当月及之后月份可直接点击修改；已过去的历史月份已锁定只读，请在 Google Sheet 中修改</div>
             </div>
             <div style="display:flex;gap:6px;">
               <button class="btn btn-sm btn-ghost" id="matrixAddMonthBtn">+ 添加月份</button>
@@ -1446,7 +1492,7 @@
               <thead>
                 <tr>
                   <th>项目 / 账户</th>
-                  ${monthsNewestFirst.map(({ m }) => `<th>${escapeHtml(m)}</th>`).join("")}
+                  ${monthsNewestFirst.map(({ m, idx }) => `<th>${escapeHtml(m)}${isPastFlowMonth(yrKey, yr, idx) ? " 🔒" : ""}</th>`).join("")}
                 </tr>
               </thead>
               <tbody>
@@ -1456,7 +1502,8 @@
                     <td>${escapeHtml(acct.name)}</td>
                     ${monthsNewestFirst.map(({ idx }) => {
                       const v = Number((yr.balances[acct.id] || [])[idx]) || 0;
-                      return `<td class="matrix-cell" data-matrix-balance="${acct.id}:${idx}">${v ? fmtPlain(v, 0) : "—"}</td>`;
+                      const locked = isPastFlowMonth(yrKey, yr, idx);
+                      return `<td class="${locked ? "matrix-cell-locked" : "matrix-cell"}" data-matrix-balance="${acct.id}:${idx}">${v ? fmtPlain(v, 0) : "—"}</td>`;
                     }).join("")}
                   </tr>
                 `).join("")}
@@ -1481,7 +1528,8 @@
                     <td>${escapeHtml(cc.name)}</td>
                     ${monthsNewestFirst.map(({ idx }) => {
                       const v = Number((yr.cardBills[cc.id] || [])[idx]) || 0;
-                      return `<td class="matrix-cell" data-matrix-card="${cc.id}:${idx}">${v ? fmtPlain(v, 0) : "—"}</td>`;
+                      const locked = isPastFlowMonth(yrKey, yr, idx);
+                      return `<td class="${locked ? "matrix-cell-locked" : "matrix-cell"}" data-matrix-card="${cc.id}:${idx}">${v ? fmtPlain(v, 0) : "—"}</td>`;
                     }).join("")}
                   </tr>
                 `).join("")}
@@ -1604,6 +1652,10 @@
   function openEditFlowAmountModal(kind, id, mIdx) {
     const yr = state.flow.years[ui.flowYear];
     const monthLabel = yr.months[mIdx];
+    if (isPastFlowMonth(ui.flowYear, yr, mIdx)) {
+      showToast(`${ui.flowYear} ${monthLabel} 为历史月份，请在 Google Sheet 中修改`, "");
+      return;
+    }
     const isBank = kind === "bank";
     const item = isBank
       ? yr.bankAccounts.find((a) => a.id === id)
