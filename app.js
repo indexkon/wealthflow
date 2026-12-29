@@ -2,8 +2,30 @@
   "use strict";
 
   // =========================================================================
-  // Application State & PWA Install Prompt
+  // Disable Mobile Pinch-Zoom & Double-Tap Zoom (Native App Feel)
   // =========================================================================
+  ["gesturestart", "gesturechange", "gestureend"].forEach((evt) => {
+    document.addEventListener(evt, (e) => e.preventDefault(), { passive: false });
+  });
+  document.addEventListener("touchmove", (e) => {
+    if (e.touches && e.touches.length > 1) e.preventDefault();
+  }, { passive: false });
+  let lastTouchEndTime = 0;
+  document.addEventListener("touchend", (e) => {
+    const now = Date.now();
+    if (now - lastTouchEndTime <= 280) {
+      const tag = e.target && e.target.tagName;
+      if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
+        e.preventDefault();
+      }
+    }
+    lastTouchEndTime = now;
+  }, { passive: false });
+
+  // =========================================================================
+  // Application State, View-Position Persistence & PWA Install Prompt
+  // =========================================================================
+  const VIEW_STATE_KEY = "wealthflow_last_view_v1";
   let state = CloudEngine.loadLocalData();
   let deferredPwaPrompt = null;
 
@@ -12,29 +34,80 @@
     deferredPwaPrompt = e;
   });
 
+  function loadSavedViewState() {
+    try {
+      const raw = localStorage.getItem(VIEW_STATE_KEY);
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  const savedView = loadSavedViewState();
   const ui = {
-    activeTab: "flow", // flow | asset | bond
-    flowYear: state.flow.yearsOrder[0] || "2026",
-    flowMonthIdx: 11, // default Dec for 2026
-    flowChartMode: "cash", // cash | card
-    flowViewMode: "detail", // detail | matrix
-    showAllYearComments: false,
-    assetInflowYearFilter: "ALL",
-    assetInflowView: "log", // log | yearly
-    bondAccountFilter: "all", // all | individual | joint
-    bondSubView: "both", // both | payouts | holdings
-    bondSort: "account", // account | maturity | coupon | mv
-    mobilePreview: false
+    activeTab: ["flow", "asset", "bond"].includes(savedView.activeTab) ? savedView.activeTab : "flow",
+    flowYear: savedView.flowYear || state.flow.yearsOrder[0] || "2026",
+    flowMonthIdx: Number.isInteger(savedView.flowMonthIdx) ? savedView.flowMonthIdx : 11,
+    flowChartMode: savedView.flowChartMode === "card" ? "card" : "cash",
+    flowViewMode: savedView.flowViewMode === "matrix" ? "matrix" : "detail",
+    showAllYearComments: Boolean(savedView.showAllYearComments),
+    assetInflowYearFilter: savedView.assetInflowYearFilter || "ALL",
+    assetInflowView: savedView.assetInflowView === "yearly" ? "yearly" : "log",
+    bondAccountFilter: ["all", "individual", "joint"].includes(savedView.bondAccountFilter) ? savedView.bondAccountFilter : "all",
+    bondSubView: ["both", "payouts", "holdings"].includes(savedView.bondSubView) ? savedView.bondSubView : "both",
+    bondSort: ["account", "maturity", "coupon", "mv"].includes(savedView.bondSort) ? savedView.bondSort : "account",
+    mobilePreview: false,
+    scrollByTab: (savedView.scrollByTab && typeof savedView.scrollByTab === "object")
+      ? { flow: Number(savedView.scrollByTab.flow) || 0, asset: Number(savedView.scrollByTab.asset) || 0, bond: Number(savedView.scrollByTab.bond) || 0 }
+      : { flow: 0, asset: 0, bond: 0 }
   };
 
-  // Ensure initial flowMonthIdx points to the latest month in flowYear
+  function getCurrentScrollY() {
+    if (document.body.classList.contains("mobile-preview")) {
+      const mainEl = document.querySelector(".main-content");
+      return mainEl ? Math.round(mainEl.scrollTop) : 0;
+    }
+    return Math.round(window.scrollY || document.documentElement.scrollTop || 0);
+  }
+
+  function applyScrollY(y, instant = true) {
+    const top = Math.max(0, Number(y) || 0);
+    if (document.body.classList.contains("mobile-preview")) {
+      const mainEl = document.querySelector(".main-content");
+      if (mainEl) mainEl.scrollTo({ top, behavior: instant ? "auto" : "smooth" });
+    } else {
+      window.scrollTo({ top, behavior: instant ? "auto" : "smooth" });
+    }
+  }
+
+  function saveViewState() {
+    try {
+      const payload = {
+        activeTab: ui.activeTab,
+        flowYear: ui.flowYear,
+        flowMonthIdx: ui.flowMonthIdx,
+        flowChartMode: ui.flowChartMode,
+        flowViewMode: ui.flowViewMode,
+        showAllYearComments: ui.showAllYearComments,
+        assetInflowYearFilter: ui.assetInflowYearFilter,
+        assetInflowView: ui.assetInflowView,
+        bondAccountFilter: ui.bondAccountFilter,
+        bondSubView: ui.bondSubView,
+        bondSort: ui.bondSort,
+        scrollByTab: ui.scrollByTab
+      };
+      localStorage.setItem(VIEW_STATE_KEY, JSON.stringify(payload));
+    } catch {}
+  }
+
+  // Ensure initial flowMonthIdx points to a valid month in flowYear
   function clampFlowMonthIdx() {
     const yr = state.flow.years[ui.flowYear];
     if (!yr) {
       ui.flowYear = state.flow.yearsOrder[0];
     }
     const cur = state.flow.years[ui.flowYear];
-    if (cur && ui.flowMonthIdx >= cur.months.length) {
+    if (cur && (ui.flowMonthIdx < 0 || ui.flowMonthIdx >= cur.months.length)) {
       ui.flowMonthIdx = Math.max(0, cur.months.length - 1);
     }
   }
@@ -600,6 +673,7 @@
 
   function renderFlow() {
     clampFlowMonthIdx();
+    saveViewState();
     const container = document.getElementById("panel-flow");
     const dispCurr = state.settings.displayCurrency;
     const yrKey = ui.flowYear;
@@ -1569,6 +1643,7 @@
   }
 
   function renderAsset() {
+    saveViewState();
     const container = document.getElementById("panel-asset");
     const dispCurr = state.settings.displayCurrency;
     const t = computeAssetTotals();
@@ -2240,6 +2315,7 @@
   }
 
   function renderBond() {
+    saveViewState();
     const container = document.getElementById("panel-bond");
     const dispCurr = state.settings.displayCurrency;
     const allBonds = state.bonds;
@@ -3153,16 +3229,21 @@
   // =========================================================================
   // Global Shell Wiring & Render Orchestration
   // =========================================================================
-  function switchTab(tab) {
-    ui.activeTab = tab;
+  function switchTab(tab, opts = {}) {
+    const { restoreScroll = false, instant = false } = opts;
+    if (!restoreScroll) {
+      ui.scrollByTab[ui.activeTab] = getCurrentScrollY();
+    }
+    ui.activeTab = ["flow", "asset", "bond"].includes(tab) ? tab : "flow";
     document.querySelectorAll(".tab-panel").forEach((el) => el.classList.remove("active"));
-    document.getElementById(`panel-${tab}`).classList.add("active");
+    const panel = document.getElementById(`panel-${ui.activeTab}`);
+    if (panel) panel.classList.add("active");
     document.querySelectorAll(".nav-item").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.tab === tab);
+      btn.classList.toggle("active", btn.dataset.tab === ui.activeTab);
     });
-    window.scrollTo({ top: 0, behavior: "smooth" });
-    const mainEl = document.querySelector(".main-content");
-    if (mainEl) mainEl.scrollTo({ top: 0, behavior: "smooth" });
+    const targetY = restoreScroll ? (ui.scrollByTab[ui.activeTab] || 0) : (ui.scrollByTab[ui.activeTab] || 0);
+    requestAnimationFrame(() => applyScrollY(targetY, instant || restoreScroll));
+    saveViewState();
   }
 
   function renderHeader() {
@@ -3197,12 +3278,19 @@
     if (btn) btn.addEventListener("click", openCloudModal);
   }
 
+  let hasRestoredInitialScroll = false;
+
   function renderAll() {
+    const keepY = hasRestoredInitialScroll ? getCurrentScrollY() : (ui.scrollByTab[ui.activeTab] || 0);
     renderHeader();
     renderNewDeviceBanner();
     renderFlow();
     renderAsset();
     renderBond();
+    saveViewState();
+    if (keepY > 0) {
+      requestAnimationFrame(() => applyScrollY(keepY, true));
+    }
   }
 
   function bootApp() {
@@ -3229,8 +3317,34 @@
       document.getElementById("mobilePreviewToggle").classList.toggle("active", ui.mobilePreview);
     });
 
-    // Initial render
+    // Track scroll position continuously so reopening always lands exactly where user left off
+    let scrollSaveTimer = null;
+    function recordScroll() {
+      if (!hasRestoredInitialScroll) return;
+      ui.scrollByTab[ui.activeTab] = getCurrentScrollY();
+      clearTimeout(scrollSaveTimer);
+      scrollSaveTimer = setTimeout(saveViewState, 100);
+    }
+    window.addEventListener("scroll", recordScroll, { passive: true });
+    const mainScrollEl = document.querySelector(".main-content");
+    if (mainScrollEl) mainScrollEl.addEventListener("scroll", recordScroll, { passive: true });
+    const persistNow = () => {
+      ui.scrollByTab[ui.activeTab] = getCurrentScrollY();
+      saveViewState();
+    };
+    window.addEventListener("pagehide", persistNow);
+    window.addEventListener("beforeunload", persistNow);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") persistNow();
+    });
+
+    // Initial render & restore exact last tab + scroll position
     renderAll();
+    switchTab(ui.activeTab, { restoreScroll: true, instant: true });
+    setTimeout(() => {
+      applyScrollY(ui.scrollByTab[ui.activeTab] || 0, true);
+      hasRestoredInitialScroll = true;
+    }, 60);
 
     // Startup sync: 0) online SYNC_TOKEN revocation check, 1) pull non-IBKR cloud state, 2) auto-refresh IBKR
     (async function initCloudAndIbkrOnBoot() {
