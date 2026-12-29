@@ -136,6 +136,7 @@
     if (toCurrency === "HKD") return v;
     if (toCurrency === "USD") return v / fx.USDHKD;
     if (toCurrency === "EUR") return (v / fx.USDHKD) * fx.USDEUR;
+    if (toCurrency === "CNH" || toCurrency === "CNY") return v / fx.CNHHKD;
     return v;
   }
 
@@ -146,6 +147,153 @@
 
   function currencySymbol(curr) {
     return { HKD: "HK$", USD: "$", EUR: "€", CNH: "¥" }[curr] || "";
+  }
+
+  function currencyOptionsHtml(selected = "HKD") {
+    return ["HKD", "USD", "EUR", "CNH"]
+      .map((c) => `<option value="${c}" ${c === selected ? "selected" : ""}>${c}</option>`)
+      .join("");
+  }
+
+  function fmtTriVal(amount, curr) {
+    const n = Number(amount) || 0;
+    const abs = Math.abs(n);
+    const dec = abs === 0 ? 0 : (abs >= 10000 ? 0 : 2);
+    return fmtMoney(n, curr, dec);
+  }
+
+  function detectFormulaCurrency(formula) {
+    const f = String(formula || "").trim();
+    if (!f) return null;
+    const patterns = [
+      { curr: "EUR", re: /^(.*)\*USDHKD\/USDEUR$/i },
+      { curr: "USD", re: /^(.*)\*USDHKD$/i },
+      { curr: "CNH", re: /^(.*)\*CNHHKD$/i }
+    ];
+    for (const p of patterns) {
+      const m = f.match(p.re);
+      if (!m) continue;
+      let inner = m[1].trim();
+      if (/USDHKD|USDEUR|CNHHKD/i.test(inner)) continue;
+      if (inner.startsWith("(") && inner.endsWith(")")) {
+        let depth = 0;
+        let wrapsAll = true;
+        for (let i = 0; i < inner.length; i++) {
+          if (inner[i] === "(") depth++;
+          else if (inner[i] === ")") depth--;
+          if (depth === 0 && i < inner.length - 1) {
+            wrapsAll = false;
+            break;
+          }
+        }
+        if (wrapsAll) inner = inner.slice(1, -1).trim();
+      }
+      return { currency: p.curr, expr: inner };
+    }
+    return null;
+  }
+
+  function buildHkdFormula(res, inputCurr) {
+    if (!res || !res.ok || res.value === 0) return "";
+    if (inputCurr === "HKD") return res.formula || "";
+    const base = res.formula ? `(${res.formula})` : String(res.value);
+    if (inputCurr === "USD") return `${base}*USDHKD`;
+    if (inputCurr === "EUR") return `${base}*USDHKD/USDEUR`;
+    if (inputCurr === "CNH") return `${base}*CNHHKD`;
+    return res.formula || "";
+  }
+
+  function renderTriCurrencyBar(el, rawExpr, inputCurr, opts = {}) {
+    if (!el) return { ok: true, value: 0, hkd: 0, usd: 0, eur: 0, formula: "" };
+    const res = evalAmountExpr(rawExpr);
+    if (!res.ok) {
+      el.innerHTML = `<div class="tri-fx-error">${escapeHtml(res.error)}</div>`;
+      return { ok: false, error: res.error };
+    }
+    const hkd = toHkd(res.value, inputCurr);
+    const usd = fromHkd(hkd, "USD");
+    const eur = fromHkd(hkd, "EUR");
+    const items = [
+      { code: "HKD", val: hkd },
+      { code: "USD", val: usd },
+      { code: "EUR", val: eur }
+    ];
+    const formulaText = res.formula
+      ? `算式: ${res.formula} = ${currencySymbol(inputCurr)}${fmtPlain(res.value, Math.abs(res.value) >= 10000 ? 0 : 2)}`
+      : (inputCurr === "CNH" && res.value !== 0 ? `输入: ¥${fmtPlain(res.value, Math.abs(res.value) >= 10000 ? 0 : 2)} CNH` : "");
+    const extraNote = opts.extraNote ? String(opts.extraNote) : "";
+
+    el.innerHTML = `
+      <div class="tri-fx-grid ${opts.compact ? "compact" : ""}">
+        ${items.map((it) => `
+          <div class="tri-fx-item ${it.code === inputCurr ? "active" : ""}">
+            <span class="tri-fx-code">${it.code}</span>
+            <span class="tri-fx-val">${fmtTriVal(it.val, it.code)}</span>
+          </div>
+        `).join("")}
+      </div>
+      ${(formulaText || extraNote) ? `
+        <div class="tri-fx-meta">
+          ${formulaText ? `<span>${escapeHtml(formulaText)}</span>` : ""}
+          ${extraNote ? `<span>${escapeHtml(extraNote)}</span>` : ""}
+        </div>
+      ` : ""}
+    `;
+    return { ok: true, value: res.value, hkd, usd, eur, formula: res.formula };
+  }
+
+  function isIbkrAccount(acct) {
+    if (!acct) return false;
+    return acct.id === "ibkr" || String(acct.name || "").toUpperCase().includes("IBKR");
+  }
+
+  function findIbkrAccount(yrObj) {
+    if (!yrObj || !Array.isArray(yrObj.bankAccounts)) return null;
+    return yrObj.bankAccounts.find((a) => isIbkrAccount(a)) || null;
+  }
+
+  function getCalendarFlowTarget() {
+    const now = new Date();
+    const yStr = String(now.getFullYear());
+    const yr = state.flow && state.flow.years && state.flow.years[yStr];
+    if (!yr || !Array.isArray(yr.months)) return null;
+    const stdMonths = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const targetName = stdMonths[now.getMonth()];
+    const idx = yr.months.findIndex((m) => String(m || "").trim().toLowerCase().startsWith(targetName.toLowerCase()));
+    return idx >= 0 ? { year: yStr, monthIdx: idx } : null;
+  }
+
+  function getDefaultLiveIbkrTargets() {
+    const targets = [];
+    const seen = new Set();
+    const pushTarget = (year, monthIdx) => {
+      const yStr = String(year);
+      const yr = state.flow && state.flow.years && state.flow.years[yStr];
+      if (!yr || !Array.isArray(yr.months) || monthIdx < 0 || monthIdx >= yr.months.length) return;
+      const key = `${yStr}:${monthIdx}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      targets.push({ year: yStr, monthIdx });
+    };
+
+    const cal = getCalendarFlowTarget();
+    if (cal) pushTarget(cal.year, cal.monthIdx);
+
+    const latestYrKey = state.flow && state.flow.yearsOrder && state.flow.yearsOrder[0];
+    const latestYr = latestYrKey ? state.flow.years[latestYrKey] : null;
+    if (latestYr && latestYr.months.length) {
+      const lastIdx = latestYr.months.length - 1;
+      if (!cal || (ui.flowYear === latestYrKey && ui.flowMonthIdx === lastIdx)) {
+        pushTarget(latestYrKey, lastIdx);
+      }
+    }
+    return targets;
+  }
+
+  function formatIbkrDateShort(asOfDate) {
+    const s = String(asOfDate || "").replace(/[^0-9]/g, "");
+    if (s.length >= 8) return `${s.slice(4, 6)}/${s.slice(6, 8)}`;
+    return String(asOfDate || "");
   }
 
   function fmtMoney(amount, currency = state.settings.displayCurrency, decimals = 0) {
@@ -358,7 +506,7 @@
 
   /**
    * Merge remote Google Sheet state while strictly preserving IBKR-direct live values
-   * (Flow latest-month IBKR, Asset Bond Net MV & Stock USD, Bond live MV & IBKR P&L)
+   * (Flow IBKR synced month(s), Asset Bond Net MV & Stock USD, Bond live MV & IBKR P&L)
    * so IBKR & Bond values come directly from IBKR API instead of Google Sheet.
    */
   function applyRemoteStatePreservingIbkr(remote) {
@@ -369,16 +517,25 @@
       (state.bonds || []).forEach((b) => { prevBondsByName[String(b.name || "").trim()] = b; });
     }
     const prevStock = keepIbkr ? (state.asset.holdings || []).find((h) => h.id === "stock_usd") : null;
-    const prevYrKey = state.flow.yearsOrder && state.flow.yearsOrder[0];
-    const prevYr = prevYrKey ? state.flow.years[prevYrKey] : null;
-    const prevIbkrIdx = prevYr ? prevYr.months.length - 1 : -1;
-    const prevIbkrVal = (keepIbkr && prevYr && prevYr.balances && prevYr.balances.ibkr && prevIbkrIdx >= 0)
-      ? prevYr.balances.ibkr[prevIbkrIdx]
-      : null;
-    const prevIbkrFormula = (keepIbkr && prevYr && prevYr.balanceFormulas && prevIbkrIdx >= 0)
-      ? prevYr.balanceFormulas[`ibkr:${prevIbkrIdx}`]
-      : null;
     const prevReport = keepIbkr ? state.ibkrLastReport : null;
+
+    // Snapshot all Flow IBKR cells previously synced directly from IBKR
+    const preservedFlowCells = [];
+    if (keepIbkr && state.flow && state.flow.years) {
+      const candidateTargets = (prevReport && Array.isArray(prevReport.flowTargets) && prevReport.flowTargets.length)
+        ? prevReport.flowTargets
+        : getDefaultLiveIbkrTargets();
+      candidateTargets.forEach((t) => {
+        const yObj = state.flow.years[t.year];
+        const acct = findIbkrAccount(yObj);
+        if (!yObj || !acct || !yObj.balances || !yObj.balances[acct.id]) return;
+        const val = yObj.balances[acct.id][t.monthIdx];
+        const form = yObj.balanceFormulas ? yObj.balanceFormulas[`${acct.id}:${t.monthIdx}`] : null;
+        if (val != null && Number(val) > 0) {
+          preservedFlowCells.push({ year: t.year, monthIdx: t.monthIdx, acctId: acct.id, val, formula: form });
+        }
+      });
+    }
 
     state = remote;
 
@@ -398,17 +555,18 @@
         const st = (state.asset.holdings || []).find((h) => h.id === "stock_usd");
         if (st) st.amount = prevStock.amount;
       }
-      if (prevIbkrVal != null && prevYrKey && state.flow.years[prevYrKey] && state.flow.years[prevYrKey].balances && state.flow.years[prevYrKey].balances.ibkr) {
-        const yObj = state.flow.years[prevYrKey];
-        const lIdx = yObj.months.length - 1;
-        if (lIdx >= 0) {
-          yObj.balances.ibkr[lIdx] = prevIbkrVal;
-          if (prevIbkrFormula) {
+      preservedFlowCells.forEach((cell) => {
+        const yObj = state.flow.years && state.flow.years[cell.year];
+        const acct = findIbkrAccount(yObj);
+        if (!yObj || !acct || !yObj.balances || !yObj.balances[acct.id]) return;
+        if (cell.monthIdx >= 0 && cell.monthIdx < yObj.months.length) {
+          yObj.balances[acct.id][cell.monthIdx] = cell.val;
+          if (cell.formula) {
             yObj.balanceFormulas = yObj.balanceFormulas || {};
-            yObj.balanceFormulas[`ibkr:${lIdx}`] = prevIbkrFormula;
+            yObj.balanceFormulas[`${acct.id}:${cell.monthIdx}`] = cell.formula;
           }
         }
-      }
+      });
       if (prevReport) state.ibkrLastReport = prevReport;
     }
 
@@ -420,14 +578,14 @@
 
   /**
    * Direct live linkage to IBKR Flex API:
-   * Updates Bond MV/P&L, Asset Bond Net MV & Stock USD, and Flow latest-month IBKR balance directly from IBKR,
+   * Updates Bond MV/P&L, Asset Bond Net MV & Stock USD, and Flow IBKR Total NAV directly from IBKR,
    * and writes the fresh IBKR numbers bidirectionally back to Google Sheet.
    */
-  async function syncIbkrLive({ silent = false, writeBackToSheet = true } = {}) {
+  async function syncIbkrLive({ silent = false, writeBackToSheet = true, targetYear = null, targetMonthIdx = null } = {}) {
     const cfg = CloudEngine.loadConfig();
     if (!cfg.gsEndpoint || !cfg.ibkrToken || !cfg.ibkrQueryIds) {
       if (!silent) {
-        showToast("请先在「云端储存 → IBKR 持仓同步」填写 IBKR Flex Token 与 Query ID", "error");
+        showToast("请先在「云端 → IBKR 持仓同步」填写 IBKR Flex Token 与 Query ID", "error");
         openCloudModal();
       }
       return null;
@@ -471,46 +629,76 @@
         }
       }
 
-      // Flow: update latest month's IBKR balance directly from IBKR NAV (or Bond+Stock+Cash fallback)
+      // Flow: update target month(s) IBKR balance directly from live IBKR Total NAV
       const effectiveNavUsd = Number(res.totalNavUsd) > 0
         ? Number(res.totalNavUsd)
         : ((Number(res.totalBondUsd) || 0) + (Number(res.totalStockUsd) || 0) + (Number(res.totalCashUsd) || 0));
 
+      const appliedTargets = [];
       if (effectiveNavUsd > 0) {
-        const latestYr = state.flow.years[state.flow.yearsOrder[0]];
-        if (latestYr && latestYr.balances && latestYr.balances.ibkr) {
-          const lastM = latestYr.months.length - 1;
-          const roundedNav = Math.round(effectiveNavUsd * 100) / 100;
-          latestYr.balances.ibkr[lastM] = Math.round(roundedNav * getFx().USDHKD * 100) / 100;
-          latestYr.balanceFormulas = latestYr.balanceFormulas || {};
-          latestYr.balanceFormulas[`ibkr:${lastM}`] = `${roundedNav}*USDHKD`;
+        const roundedNav = Math.round(effectiveNavUsd * 100) / 100;
+        const navHkd = Math.round(roundedNav * getFx().USDHKD * 100) / 100;
+        const targets = [];
+
+        if (targetYear != null && targetMonthIdx != null) {
+          targets.push({ year: String(targetYear), monthIdx: Number(targetMonthIdx) });
+        } else {
+          getDefaultLiveIbkrTargets().forEach((t) => targets.push(t));
         }
+
+        targets.forEach((t) => {
+          const yObj = state.flow.years && state.flow.years[t.year];
+          const ibkrAcct = findIbkrAccount(yObj);
+          if (!yObj || !ibkrAcct || t.monthIdx < 0 || t.monthIdx >= yObj.months.length) return;
+          if (!yObj.balances[ibkrAcct.id]) yObj.balances[ibkrAcct.id] = new Array(yObj.months.length).fill(0);
+          yObj.balances[ibkrAcct.id][t.monthIdx] = navHkd;
+          yObj.balanceFormulas = yObj.balanceFormulas || {};
+          yObj.balanceFormulas[`${ibkrAcct.id}:${t.monthIdx}`] = `${roundedNav}*USDHKD`;
+          appliedTargets.push({ year: t.year, monthIdx: t.monthIdx, monthLabel: yObj.months[t.monthIdx] });
+        });
       }
+
+      const prevTargets = (state.ibkrLastReport && Array.isArray(state.ibkrLastReport.flowTargets))
+        ? state.ibkrLastReport.flowTargets
+        : [];
+      const mergedTargetsMap = new Map();
+      [...prevTargets, ...appliedTargets].forEach((t) => {
+        if (t && t.year != null && t.monthIdx != null) {
+          mergedTargetsMap.set(`${t.year}:${t.monthIdx}`, { year: String(t.year), monthIdx: Number(t.monthIdx) });
+        }
+      });
 
       state.ibkrLastReport = {
         asOfDate: res.asOfDate || new Date().toISOString().slice(0, 10),
         syncedAt: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
         accounts: res.accounts || [],
+        accountNavs: res.accountNavs || [],
         matchedCount: matchedBonds,
         totalBondUsd: res.totalBondUsd || 0,
         totalBondPnlUsd: Math.round(totalBondPnlUsd * 100) / 100,
         totalNavUsd: Math.round(effectiveNavUsd * 100) / 100,
+        flowTargets: Array.from(mergedTargetsMap.values()),
         unmatched
       };
 
       CloudEngine.saveLocalData(state);
       renderAll();
 
+      const targetLabel = appliedTargets.length
+        ? appliedTargets.map((t) => `${t.year} ${t.monthLabel}`).join("/")
+        : "";
+      const navSummary = `总净值 $${fmtPlain(effectiveNavUsd, 0)} (≈ HK$${fmtPlain(toHkd(effectiveNavUsd, "USD"), 0)})`;
+
       // Bidirectionally write fresh IBKR data back to Google Sheet
       if (writeBackToSheet && cfg.enabled && CloudEngine.isConfigured(cfg)) {
         try {
           await CloudEngine.pushToCloud(state, cfg);
-          if (!silent) showToast(`IBKR 实时同步成功 (${matchedBonds} 支债) 并已双向写回 Google Sheet`, "success");
+          if (!silent) showToast(`IBKR 实时同步完成 · ${navSummary}${targetLabel ? ` → ${targetLabel}` : ""}`, "success");
         } catch (writeErr) {
-          if (!silent) showToast(`IBKR 已更新，但写回 Google Sheet 失败: ${writeErr.message}`, "error");
+          if (!silent) showToast(`IBKR 已更新，但写回表格失败: ${writeErr.message}`, "error");
         }
       } else if (!silent) {
-        showToast(`IBKR 实时同步完成：匹配 ${matchedBonds} 支债 · NAV $${fmtPlain(effectiveNavUsd, 0)}`, "success");
+        showToast(`IBKR 实时同步完成 · ${navSummary}${targetLabel ? ` → ${targetLabel}` : ""}`, "success");
       }
       return res;
     } catch (err) {
@@ -699,7 +887,16 @@
       .filter((x) => x.text);
 
     const hideZero = Boolean(state.settings.hideZeroFlowAccounts);
-    const visibleBankAccts = yr.bankAccounts.filter((a) => !hideZero || (Number((yr.balances[a.id] || [])[mIdx]) || 0) !== 0);
+    const calTarget = getCalendarFlowTarget();
+    const isLiveFlowMonth = (calTarget && calTarget.year === yrKey && calTarget.monthIdx === mIdx)
+      || (yrKey === state.flow.yearsOrder[0] && mIdx === yr.months.length - 1);
+    const syncedIbkrSet = new Set(
+      ((state.ibkrLastReport && state.ibkrLastReport.flowTargets) || []).map((t) => `${t.year}:${t.monthIdx}`)
+    );
+    const isSyncedIbkrCell = isLiveFlowMonth || syncedIbkrSet.has(`${yrKey}:${mIdx}`);
+    const visibleBankAccts = yr.bankAccounts.filter((a) =>
+      !hideZero || (Number((yr.balances[a.id] || [])[mIdx]) || 0) !== 0 || (isIbkrAccount(a) && isLiveFlowMonth)
+    );
     // Display newest month on the far left (while keeping chronological indices internally for MoM & trend chart)
     const monthsNewestFirst = yr.months.map((m, idx) => ({ m, idx })).reverse();
 
@@ -841,7 +1038,14 @@
                 const diffHkd = prevHkd !== null ? valHkd - prevHkd : null;
                 const share = curCashHkd > 0 ? (valHkd / curCashHkd) * 100 : 0;
                 const formula = (yr.balanceFormulas || {})[`${acct.id}:${mIdx}`] || "";
-                const isIbkrLatest = acct.id === "ibkr" && yrKey === state.flow.yearsOrder[0] && mIdx === yr.months.length - 1;
+                const isIbkrRow = isIbkrAccount(acct);
+                const ibkrRep = state.ibkrLastReport;
+                const acctNavTip = (ibkrRep && Array.isArray(ibkrRep.accountNavs) && ibkrRep.accountNavs.length)
+                  ? ibkrRep.accountNavs.map((a) => `${a.accountId}: $${fmtPlain(a.navUsd, 0)}`).join(" | ")
+                  : "";
+                const ibkrLiveCaption = (isIbkrRow && isSyncedIbkrCell && ibkrRep && ibkrRep.totalNavUsd > 0)
+                  ? `总净值 $${fmtPlain(ibkrRep.totalNavUsd, 0)}${ibkrRep.asOfDate ? ` · ${formatIbkrDateShort(ibkrRep.asOfDate)}` : ""}`
+                  : "";
 
                 return `
                   <div class="ledger-row ${valHkd === 0 ? "zero-row" : ""}" data-edit-balance="${acct.id}">
@@ -850,12 +1054,18 @@
                       <div style="min-width:0;flex:1;">
                         <div class="ledger-name">
                           <span>${escapeHtml(acct.name)}</span>
-                          ${isIbkrLatest ? `<span class="tag tag-ibkr-live">直连</span>` : ""}
-                          ${formula ? `<span class="tag tag-formula">=${escapeHtml(formula)}</span>` : ""}
+                          ${isIbkrRow ? `
+                            <button type="button" class="inline-sync-btn ${ibkrSyncInFlight ? "spinning" : ""}" data-flow-ibkr-sync title="${acctNavTip ? `${acctNavTip} · ` : ""}点击拉取 IBKR 实时总净值到 ${escapeHtml(yrKey)} ${escapeHtml(monthLabel)}" ${ibkrSyncInFlight ? "disabled" : ""}>
+                              <span class="sync-glyph">↻</span>
+                              <span>${ibkrSyncInFlight ? "拉取中" : "实时净值"}</span>
+                            </button>
+                          ` : ""}
+                          ${formula && !(isIbkrRow && ibkrLiveCaption) ? `<span class="tag tag-formula">=${escapeHtml(formula)}</span>` : ""}
                         </div>
+                        ${ibkrLiveCaption ? `<div class="ibkr-nav-meta num" title="${escapeHtml(acctNavTip)}">${escapeHtml(ibkrLiveCaption)}</div>` : ""}
                         ${valHkd > 0 ? `
                           <div class="share-bar"><div class="share-bar-fill" style="width:${Math.min(100, Math.max(2, share)).toFixed(1)}%"></div></div>
-                        ` : `<div class="ledger-meta">—</div>`}
+                        ` : (!ibkrLiveCaption ? `<div class="ledger-meta">—</div>` : "")}
                       </div>
                     </div>
                     <div class="ledger-right">
@@ -905,7 +1115,12 @@
                         </div>
                         ${subItems.length ? `
                           <div class="subcard-chips num">
-                            ${subItems.map((sc) => `<span class="subcard-chip">${escapeHtml(sc.name)} ${fmtPlain(sc.amount, 0)}</span>`).join("")}
+                            ${subItems.map((sc) => {
+                              const dispAmt = (sc.currency && sc.currency !== "HKD" && sc.origAmount != null)
+                                ? `${currencySymbol(sc.currency)}${fmtPlain(sc.origAmount, 0)}`
+                                : fmtPlain(sc.amount, 0);
+                              return `<span class="subcard-chip">${escapeHtml(sc.name)} ${dispAmt}</span>`;
+                            }).join("")}
                           </div>
                         ` : ""}
                         ${valHkd > 0 ? `
@@ -1056,7 +1271,17 @@
       if (el) el.addEventListener("click", () => openAddFlowAccountModal("bank"));
     });
     const flowSyncIbkrBtn = document.getElementById("flowSyncIbkrBtn");
-    if (flowSyncIbkrBtn) flowSyncIbkrBtn.addEventListener("click", () => syncIbkrLive({ silent: false, writeBackToSheet: true }));
+    if (flowSyncIbkrBtn) {
+      flowSyncIbkrBtn.addEventListener("click", () =>
+        syncIbkrLive({ silent: false, writeBackToSheet: true, targetYear: ui.flowYear, targetMonthIdx: ui.flowMonthIdx })
+      );
+    }
+    container.querySelectorAll("[data-flow-ibkr-sync]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        syncIbkrLive({ silent: false, writeBackToSheet: true, targetYear: ui.flowYear, targetMonthIdx: ui.flowMonthIdx });
+      });
+    });
     const addCardBtn = document.getElementById("addCardAcctBtn");
     if (addCardBtn) addCardBtn.addEventListener("click", () => openAddFlowAccountModal("card"));
 
@@ -1097,11 +1322,20 @@
     const currentVal = Number((isBank ? yr.balances[id] : yr.cardBills[id])[mIdx]) || 0;
     const formulaMap = isBank ? (yr.balanceFormulas || {}) : (yr.cardFormulas || {});
     const currentFormula = formulaMap[cellKey] || "";
-    const initialInput = currentFormula || (currentVal ? String(currentVal) : "");
+    const detected = detectFormulaCurrency(currentFormula);
+    const initialCurr = detected ? detected.currency : "HKD";
+    const initialInput = detected ? detected.expr : (currentFormula || (currentVal ? String(currentVal) : ""));
+    const isIbkrRow = isBank && isIbkrAccount(item);
 
     // Sub-card breakdown state (for Credit Cards only; preserves existing months untouched unless user adds sub-cards)
     let subItems = (!isBank && yr.cardSubItems && Array.isArray(yr.cardSubItems[cellKey]))
-      ? structuredClone(yr.cardSubItems[cellKey])
+      ? structuredClone(yr.cardSubItems[cellKey]).map((sc) => ({
+          name: sc.name || "",
+          currency: sc.currency || "HKD",
+          amount: Number(sc.amount) || 0,
+          origAmount: sc.origAmount != null ? Number(sc.origAmount) : (Number(sc.amount) || 0),
+          rawAmount: sc.origAmount != null ? String(sc.origAmount) : (sc.amount ? String(sc.amount) : "")
+        }))
       : [];
 
     const savedTpl = (state.flow.cardTemplates && state.flow.cardTemplates[id]) || [];
@@ -1109,23 +1343,30 @@
     const allCardChips = Array.from(new Set([...savedTpl, ...defaultSuggestions]));
 
     openModal({
-      title: `${ui.flowYear} ${monthLabel} · ${item.name} (${isBank ? "现金结余" : "信用卡结单"})`,
+      title: `${ui.flowYear} ${monthLabel} · ${item.name} (${isBank ? "结余" : "账单"})`,
       bodyHtml: `
         <div class="form-group">
-          <label class="form-label">总金额 (HKD) — 支持逗号隔开自动求和，如 100,200,300 或 6704+5150</label>
-          <input type="text" class="form-input num" id="flowAmtInput" value="${escapeHtml(initialInput)}" placeholder="例如: 100,200 或 11444+1500+5251" autofocus />
-          <div class="calc-preview num" id="flowCalcPreview">当前数值: HK$${fmtPlain(currentVal, 2)}</div>
-          <div class="form-hint">提示：可用英文/中文逗号（100,200 或 100，200）或 + 号隔开多笔金额，系统自动求和。</div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px;">
+            <label class="form-label" style="margin-bottom:0;">输入金额（选币种 · 逗号自动求和）</label>
+            ${isIbkrRow && isIbkrConfigured() ? `<button type="button" class="inline-sync-btn" id="modalPullIbkrNavBtn">↻ 拉取 IBKR 总净值</button>` : ""}
+          </div>
+          <div class="amt-currency-row" id="flowAmtRow">
+            <select class="amt-curr-select" id="flowAmtCurr" aria-label="选择货币">
+              ${currencyOptionsHtml(initialCurr)}
+            </select>
+            <input type="text" class="amt-value-input num" id="flowAmtInput" value="${escapeHtml(initialInput)}" placeholder="如 100,200 或 11444+1500" autofocus />
+          </div>
+          <div class="tri-fx-wrap num" id="flowTriFx"></div>
         </div>
 
         ${!isBank ? `
           <div class="subcard-box">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
               <div>
-                <div style="font-size:12.5px;font-weight:700;color:var(--ink);">分卡明细 (可选 · 自动求和带入总金额)</div>
-                <div style="font-size:11px;color:var(--ink-muted);">例如添加 Red卡 100、Visa 200；已有金额月份不添加则保持原样</div>
+                <div style="font-size:12.5px;font-weight:700;color:var(--ink);">分卡明细 (可选 · 支持分卡选币种)</div>
+                <div style="font-size:11px;color:var(--ink-muted);">各子卡自动换算并求和带入总金额</div>
               </div>
-              <button type="button" class="btn btn-sm btn-ghost" id="addCustomSubCardBtn">+ 自定义子卡</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="addCustomSubCardBtn">+ 子卡</button>
             </div>
             <div id="subCardsList"></div>
             <div class="quick-chips" id="quickCardChips">
@@ -1141,41 +1382,55 @@
       `,
       onMount: () => {
         const input = document.getElementById("flowAmtInput");
-        const preview = document.getElementById("flowCalcPreview");
+        const currSel = document.getElementById("flowAmtCurr");
+        const amtRow = document.getElementById("flowAmtRow");
+        const triWrap = document.getElementById("flowTriFx");
         let lastManualInput = initialInput;
+        let lastManualCurr = initialCurr;
 
         function updatePreview() {
-          const res = evalAmountExpr(input.value);
-          if (!res.ok) {
-            preview.style.background = "var(--rose-soft)";
-            preview.style.color = "var(--rose)";
-            preview.textContent = res.error;
-          } else {
-            preview.style.background = "var(--emerald-soft)";
-            preview.style.color = "#065f46";
-            const exprNote = res.formula ? ` · 算式: ${res.formula}` : "";
-            preview.textContent = `计算结果: HK$${fmtPlain(res.value, 2)} (≈ US$${fmtPlain(fromHkd(res.value, "USD"), 0)})${exprNote}`;
-          }
+          renderTriCurrencyBar(triWrap, input.value, currSel.value);
         }
 
         function syncTotalFromSubCards() {
           if (isBank) return;
           if (!subItems.length) {
             input.readOnly = false;
-            input.style.background = "";
+            currSel.disabled = false;
+            amtRow.classList.remove("is-readonly");
+            currSel.value = lastManualCurr;
             input.value = lastManualInput;
             updatePreview();
             return;
           }
           const parts = [];
-          subItems.forEach((sc) => {
-            const parsed = evalAmountExpr(sc.rawAmount != null ? sc.rawAmount : sc.amount);
-            sc.amount = parsed.ok ? parsed.value : 0;
-            if (sc.amount > 0) parts.push(String(sc.amount));
+          subItems.forEach((sc, idx) => {
+            const c = sc.currency || "HKD";
+            const parsed = evalAmountExpr(sc.rawAmount != null ? sc.rawAmount : sc.origAmount);
+            const origVal = parsed.ok ? parsed.value : 0;
+            const hkdVal = Math.round(toHkd(origVal, c) * 100) / 100;
+            sc.origAmount = origVal;
+            sc.amount = hkdVal;
+            const hintEl = document.querySelector(`[data-sub-hint="${idx}"]`);
+            if (hintEl) {
+              if (origVal > 0 && c !== "HKD") {
+                hintEl.textContent = `≈ HK$${fmtPlain(hkdVal, 2)} · US$${fmtPlain(fromHkd(hkdVal, "USD"), 2)} · €${fmtPlain(fromHkd(hkdVal, "EUR"), 2)}`;
+                hintEl.style.display = "block";
+              } else {
+                hintEl.textContent = "";
+                hintEl.style.display = "none";
+              }
+            }
+            if (origVal > 0) {
+              const partExpr = buildHkdFormula(parsed, c) || String(hkdVal);
+              parts.push(partExpr);
+            }
           });
+          currSel.value = "HKD";
+          currSel.disabled = true;
           input.value = parts.length ? parts.join("+") : "0";
           input.readOnly = true;
-          input.style.background = "var(--surface-muted)";
+          amtRow.classList.add("is-readonly");
           updatePreview();
         }
 
@@ -1184,19 +1439,31 @@
           const listEl = document.getElementById("subCardsList");
           if (!listEl) return;
           if (!subItems.length) {
-            listEl.innerHTML = `<div style="font-size:11.5px;color:var(--ink-faint);padding:2px 0 4px;">暂未拆分具体子卡，点击下方快捷卡名即可快速添加分项：</div>`;
+            listEl.innerHTML = `<div style="font-size:11.5px;color:var(--ink-faint);padding:2px 0 4px;">点击下方快捷卡名即可拆分添加：</div>`;
           } else {
             listEl.innerHTML = subItems.map((sc, idx) => `
               <div class="subcard-row">
-                <input type="text" class="form-input" data-sub-name="${idx}" value="${escapeHtml(sc.name)}" placeholder="子卡名称 (如 Red卡)" />
-                <input type="text" class="form-input num" data-sub-amt="${idx}" value="${escapeHtml(sc.rawAmount != null ? sc.rawAmount : (sc.amount || ""))}" placeholder="金额 (支持逗号求和)" />
+                <input type="text" class="form-input" data-sub-name="${idx}" value="${escapeHtml(sc.name)}" placeholder="子卡名称" />
+                <div class="amt-currency-row subcard-amt-wrap">
+                  <select class="amt-curr-select" data-sub-curr="${idx}" aria-label="子卡币种">
+                    ${currencyOptionsHtml(sc.currency || "HKD")}
+                  </select>
+                  <input type="text" class="amt-value-input num" data-sub-amt="${idx}" value="${escapeHtml(sc.rawAmount != null ? sc.rawAmount : (sc.origAmount || ""))}" placeholder="金额 (逗号求和)" />
+                </div>
                 <button type="button" class="icon-btn" data-sub-del="${idx}" title="移除该子卡" style="width:32px;height:32px;color:var(--rose);">×</button>
+                <div class="subcard-conv-hint num" data-sub-hint="${idx}" style="display:none;"></div>
               </div>
             `).join("");
 
             listEl.querySelectorAll("[data-sub-name]").forEach((el) => {
               el.addEventListener("input", () => {
                 subItems[Number(el.dataset.subName)].name = el.value;
+              });
+            });
+            listEl.querySelectorAll("[data-sub-curr]").forEach((el) => {
+              el.addEventListener("change", () => {
+                subItems[Number(el.dataset.subCurr)].currency = el.value;
+                syncTotalFromSubCards();
               });
             });
             listEl.querySelectorAll("[data-sub-amt]").forEach((el) => {
@@ -1215,12 +1482,33 @@
           }
         }
 
+        const pullIbkrBtn = document.getElementById("modalPullIbkrNavBtn");
+        if (pullIbkrBtn) {
+          pullIbkrBtn.addEventListener("click", async () => {
+            pullIbkrBtn.disabled = true;
+            pullIbkrBtn.textContent = "拉取中...";
+            const res = await syncIbkrLive({ silent: true, writeBackToSheet: false, targetYear: ui.flowYear, targetMonthIdx: mIdx });
+            pullIbkrBtn.disabled = false;
+            pullIbkrBtn.textContent = "↻ 拉取 IBKR 总净值";
+            if (res && Number(res.totalNavUsd) > 0) {
+              currSel.value = "USD";
+              input.value = String(Math.round(Number(res.totalNavUsd) * 100) / 100);
+              lastManualCurr = "USD";
+              lastManualInput = input.value;
+              updatePreview();
+              showToast(`已填入 IBKR 实时总净值 $${fmtPlain(res.totalNavUsd, 2)}`, "success");
+            } else {
+              showToast("未能拉取到 IBKR 总净值，请检查 IBKR 配置", "error");
+            }
+          });
+        }
+
         if (!isBank) {
           renderSubCards();
           if (subItems.length) syncTotalFromSubCards();
 
           document.getElementById("addCustomSubCardBtn").addEventListener("click", () => {
-            subItems.push({ name: "", amount: 0, rawAmount: "" });
+            subItems.push({ name: "", currency: "HKD", amount: 0, origAmount: 0, rawAmount: "" });
             renderSubCards();
             syncTotalFromSubCards();
             const inputs = document.querySelectorAll("[data-sub-name]");
@@ -1230,7 +1518,7 @@
           document.querySelectorAll("[data-add-chip]").forEach((chip) => {
             chip.addEventListener("click", () => {
               const cardName = chip.dataset.addChip;
-              subItems.push({ name: cardName, amount: 0, rawAmount: "" });
+              subItems.push({ name: cardName, currency: "HKD", amount: 0, origAmount: 0, rawAmount: "" });
               renderSubCards();
               syncTotalFromSubCards();
               const amtInputs = document.querySelectorAll("[data-sub-amt]");
@@ -1248,6 +1536,10 @@
           if (!subItems.length) lastManualInput = input.value;
           updatePreview();
         });
+        currSel.addEventListener("change", () => {
+          if (!subItems.length) lastManualCurr = currSel.value;
+          updatePreview();
+        });
 
         function save() {
           if (!isBank && subItems.length) syncTotalFromSubCards();
@@ -1256,30 +1548,35 @@
             showToast(res.error, "error");
             return;
           }
+          const chosenCurr = currSel.value;
+          const hkdValue = Math.round(toHkd(res.value, chosenCurr) * 100) / 100;
+          const formulaToStore = buildHkdFormula(res, chosenCurr);
+
           if (isBank) {
             if (!yr.balances[id]) yr.balances[id] = new Array(yr.months.length).fill(0);
-            yr.balances[id][mIdx] = res.value;
+            yr.balances[id][mIdx] = hkdValue;
             yr.balanceFormulas = yr.balanceFormulas || {};
-            if (res.formula) yr.balanceFormulas[cellKey] = res.formula;
+            if (formulaToStore) yr.balanceFormulas[cellKey] = formulaToStore;
             else delete yr.balanceFormulas[cellKey];
           } else {
             if (!yr.cardBills[id]) yr.cardBills[id] = new Array(yr.months.length).fill(0);
-            yr.cardBills[id][mIdx] = res.value;
+            yr.cardBills[id][mIdx] = hkdValue;
             yr.cardFormulas = yr.cardFormulas || {};
-            if (res.formula) yr.cardFormulas[cellKey] = res.formula;
+            if (formulaToStore) yr.cardFormulas[cellKey] = formulaToStore;
             else delete yr.cardFormulas[cellKey];
 
             yr.cardSubItems = yr.cardSubItems || {};
             const validSubs = subItems
               .map((sc) => ({
                 name: (sc.name || "子卡").trim() || "子卡",
-                amount: Number(sc.amount) || 0
+                amount: Number(sc.amount) || 0,
+                origAmount: Number(sc.origAmount) || 0,
+                currency: sc.currency || "HKD"
               }))
               .filter((sc) => sc.amount > 0 || sc.name !== "子卡");
 
             if (validSubs.length) {
               yr.cardSubItems[cellKey] = validSubs;
-              // Remember custom card names as quick chips for future months
               state.flow.cardTemplates = state.flow.cardTemplates || {};
               const existingTpl = state.flow.cardTemplates[id] || [];
               state.flow.cardTemplates[id] = Array.from(new Set([...existingTpl, ...validSubs.map((s) => s.name)]));
@@ -1288,7 +1585,7 @@
             }
           }
           closeModal();
-          commitState(`已更新 ${item.name} (${monthLabel}) 为 HK$${fmtPlain(res.value, 0)}`);
+          commitState(`已更新 ${item.name} (${monthLabel}) 为 HK$${fmtPlain(hkdValue, 0)}`);
         }
 
         input.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); });
@@ -1300,6 +1597,7 @@
             renderSubCards();
             syncTotalFromSubCards();
           }
+          currSel.value = "HKD";
           input.value = "0";
           save();
         });
@@ -1995,11 +2293,11 @@
     openModal({
       title: isNew ? "新增资产项" : `编辑资产 · ${h.name}`,
       bodyHtml: `
-        <div class="form-group">
-          <label class="form-label">资产名称</label>
-          <input type="text" class="form-input" id="hName" value="${escapeHtml(h.name)}" placeholder="例如：股票、定期存款、基金、房产" />
-        </div>
         <div class="form-row">
+          <div class="form-group">
+            <label class="form-label">资产名称</label>
+            <input type="text" class="form-input" id="hName" value="${escapeHtml(h.name)}" placeholder="如：股票、定期、基金" />
+          </div>
           <div class="form-group">
             <label class="form-label">所属分类</label>
             <select class="form-select" id="hGroup">
@@ -2008,19 +2306,16 @@
               <option value="baby" ${h.group === "baby" ? "selected" : ""}>宝宝资产账户</option>
             </select>
           </div>
-          <div class="form-group">
-            <label class="form-label">币种</label>
-            <select class="form-select" id="hCurr">
-              <option value="HKD" ${h.currency === "HKD" ? "selected" : ""}>HKD 港币</option>
-              <option value="USD" ${h.currency === "USD" ? "selected" : ""}>USD 美元</option>
-              <option value="CNH" ${h.currency === "CNH" ? "selected" : ""}>CNH 离岸人民币</option>
-              <option value="EUR" ${h.currency === "EUR" ? "selected" : ""}>EUR 欧元</option>
-            </select>
-          </div>
         </div>
         <div class="form-group">
-          <label class="form-label">金额 (支持四则运算公式)</label>
-          <input type="text" class="form-input num" id="hAmount" value="${h.amount}" />
+          <label class="form-label">金额（选币种 · 逗号自动求和）</label>
+          <div class="amt-currency-row">
+            <select class="amt-curr-select" id="hCurr" aria-label="选择货币">
+              ${currencyOptionsHtml(h.currency || "HKD")}
+            </select>
+            <input type="text" class="amt-value-input num" id="hAmount" value="${h.amount}" placeholder="支持 100,200 或公式" />
+          </div>
+          <div class="tri-fx-wrap num" id="hTriFx"></div>
         </div>
         <div class="form-group">
           <label class="form-label">备注</label>
@@ -2033,6 +2328,14 @@
         <button class="btn btn-primary" id="hSaveBtn">保存</button>
       `,
       onMount: () => {
+        const amtEl = document.getElementById("hAmount");
+        const currEl = document.getElementById("hCurr");
+        const triEl = document.getElementById("hTriFx");
+        const refreshTri = () => renderTriCurrencyBar(triEl, amtEl.value, currEl.value);
+        amtEl.addEventListener("input", refreshTri);
+        currEl.addEventListener("change", refreshTri);
+        refreshTri();
+
         document.getElementById("hCancelBtn").addEventListener("click", closeModal);
         if (!isNew) {
           document.getElementById("hDelBtn").addEventListener("click", () => {
@@ -2043,12 +2346,12 @@
         }
         document.getElementById("hSaveBtn").addEventListener("click", () => {
           const name = document.getElementById("hName").value.trim();
-          const res = evalAmountExpr(document.getElementById("hAmount").value);
+          const res = evalAmountExpr(amtEl.value);
           if (!name) return showToast("请输入资产名称", "error");
           if (!res.ok) return showToast(res.error, "error");
           h.name = name;
           h.group = document.getElementById("hGroup").value;
-          h.currency = document.getElementById("hCurr").value;
+          h.currency = currEl.value;
           h.amount = res.value;
           h.note = document.getElementById("hNote").value.trim();
           if (isNew) state.asset.holdings.push(h);
@@ -2069,7 +2372,7 @@
     const normGroup = (inf.group === "zhangjiguo" || inf.group === "col2") ? "col2" : (inf.group === "duweiqing" || inf.group === "col1") ? "col1" : "cash";
 
     openModal({
-      title: isNew ? "记录新的大额资金流入" : `编辑大额流入 · ${inf.date}`,
+      title: isNew ? "记录大额流入" : `编辑流入 · ${inf.date}`,
       bodyHtml: `
         <div class="form-row">
           <div class="form-group">
@@ -2077,18 +2380,24 @@
             <input type="text" class="form-input num" id="infDate" value="${escapeHtml(inf.date)}" placeholder="2026.12" />
           </div>
           <div class="form-group">
-            <label class="form-label">资金来源 / 付款人</label>
+            <label class="form-label">资金来源</label>
             <input type="text" class="form-input" id="infSource" value="${escapeHtml(inf.source)}" list="sourceSuggestions" />
             <datalist id="sourceSuggestions">
               ${existingSources.map((s) => `<option value="${escapeHtml(s)}"></option>`).join("")}
             </datalist>
           </div>
         </div>
-        <div class="form-row">
-          <div class="form-group">
-            <label class="form-label">入账金额 (HKD · 支持逗号求和或 50000*7.8)</label>
-            <input type="text" class="form-input num" id="infAmount" value="${inf.amountHkd || ""}" placeholder="例如: 390000 或 50000*7.8" />
+        <div class="form-group">
+          <label class="form-label">入账金额（选币种 · 自动换算三币）</label>
+          <div class="amt-currency-row">
+            <select class="amt-curr-select" id="infCurr" aria-label="选择货币">
+              ${currencyOptionsHtml("HKD")}
+            </select>
+            <input type="text" class="amt-value-input num" id="infAmount" value="${inf.amountHkd || ""}" placeholder="如 390000 或 50000" />
           </div>
+          <div class="tri-fx-wrap num" id="infTriFx"></div>
+        </div>
+        <div class="form-row">
           <div class="form-group">
             <label class="form-label">年度汇总归类</label>
             <select class="form-select" id="infGroup">
@@ -2097,16 +2406,16 @@
               <option value="cash" ${normGroup === "cash" ? "selected" : ""}>${escapeHtml(labels.cash)}</option>
             </select>
           </div>
-        </div>
-        <div class="form-group">
-          <label class="form-label">备注说明</label>
-          <input type="text" class="form-input" id="infNote" value="${escapeHtml(inf.note || "")}" placeholder="例如：50,000 USD 汇款入账" />
+          <div class="form-group">
+            <label class="form-label">备注说明</label>
+            <input type="text" class="form-input" id="infNote" value="${escapeHtml(inf.note || "")}" placeholder="可选备注" />
+          </div>
         </div>
         ${isNew ? `
           <div class="form-group">
             <label class="switch-label">
               <input type="checkbox" class="switch-input" id="infSyncYearly" checked />
-              <span>同时将本笔金额累加到对应年份的来源汇总表中</span>
+              <span>同步累加到年度来源汇总</span>
             </label>
           </div>
         ` : ""}
@@ -2117,6 +2426,14 @@
         <button class="btn btn-primary" id="infSaveBtn">保存记录</button>
       `,
       onMount: () => {
+        const amtEl = document.getElementById("infAmount");
+        const currEl = document.getElementById("infCurr");
+        const triEl = document.getElementById("infTriFx");
+        const refreshTri = () => renderTriCurrencyBar(triEl, amtEl.value, currEl.value);
+        amtEl.addEventListener("input", refreshTri);
+        currEl.addEventListener("change", refreshTri);
+        refreshTri();
+
         document.getElementById("infCancelBtn").addEventListener("click", closeModal);
         if (!isNew) {
           document.getElementById("infDelBtn").addEventListener("click", () => {
@@ -2128,17 +2445,22 @@
         document.getElementById("infSaveBtn").addEventListener("click", () => {
           const date = document.getElementById("infDate").value.trim();
           const source = document.getElementById("infSource").value.trim();
-          const res = evalAmountExpr(document.getElementById("infAmount").value);
+          const res = evalAmountExpr(amtEl.value);
+          const chosenCurr = currEl.value;
           const group = document.getElementById("infGroup").value;
           const note = document.getElementById("infNote").value.trim();
           if (!date || !source) return showToast("请填写日期与来源", "error");
           if (!res.ok || res.value <= 0) return showToast("请输入有效的正数金额", "error");
 
+          const hkdAmount = Math.round(toHkd(res.value, chosenCurr) * 100) / 100;
           inf.date = date;
           inf.source = source;
           inf.group = group;
-          inf.amountHkd = res.value;
-          inf.note = note || (res.formula ? res.formula : "");
+          inf.amountHkd = hkdAmount;
+          const autoNote = chosenCurr !== "HKD"
+            ? `${currencySymbol(chosenCurr)}${fmtPlain(res.value, 0)} ${chosenCurr}`
+            : (res.formula || "");
+          inf.note = note || autoNote;
 
           if (isNew) {
             state.asset.inflows.unshift(inf);
@@ -2151,16 +2473,16 @@
                 state.asset.yearlyInflowSummary.sort((a, b) => a.year.localeCompare(b.year));
               }
               if (group === "col1") {
-                yrRow.col1 = getRowCol1(yrRow) + res.value;
+                yrRow.col1 = getRowCol1(yrRow) + hkdAmount;
               } else if (group === "col2") {
-                yrRow.col2 = getRowCol2(yrRow) + res.value;
+                yrRow.col2 = getRowCol2(yrRow) + hkdAmount;
               } else {
-                yrRow.cash = (Number(yrRow.cash) || 0) + res.value;
+                yrRow.cash = (Number(yrRow.cash) || 0) + hkdAmount;
               }
             }
           }
           closeModal();
-          commitState(`已记录大额流入 +HK$${fmtPlain(res.value, 0)}`);
+          commitState(`已记录大额流入 +HK$${fmtPlain(hkdAmount, 0)}`);
         });
       }
     });
@@ -2171,19 +2493,31 @@
     if (!row) return;
     const labels = getInflowLabels();
     openModal({
-      title: `编辑 ${row.year} 年大额流入来源汇总 (HKD)`,
+      title: `编辑 ${row.year} 年流入汇总`,
       bodyHtml: `
         <div class="form-group">
-          <label class="form-label">${escapeHtml(labels.col1)} (HKD)</label>
-          <input type="text" class="form-input num" id="ysCol1" value="${getRowCol1(row)}" />
+          <label class="form-label">${escapeHtml(labels.col1)}</label>
+          <div class="amt-currency-row">
+            <select class="amt-curr-select" id="ysCol1Curr">${currencyOptionsHtml("HKD")}</select>
+            <input type="text" class="amt-value-input num" id="ysCol1" value="${getRowCol1(row)}" />
+          </div>
+          <div class="tri-fx-wrap num" id="ysCol1Tri"></div>
         </div>
         <div class="form-group">
-          <label class="form-label">${escapeHtml(labels.col2)} (HKD)</label>
-          <input type="text" class="form-input num" id="ysCol2" value="${getRowCol2(row)}" />
+          <label class="form-label">${escapeHtml(labels.col2)}</label>
+          <div class="amt-currency-row">
+            <select class="amt-curr-select" id="ysCol2Curr">${currencyOptionsHtml("HKD")}</select>
+            <input type="text" class="amt-value-input num" id="ysCol2" value="${getRowCol2(row)}" />
+          </div>
+          <div class="tri-fx-wrap num" id="ysCol2Tri"></div>
         </div>
         <div class="form-group">
-          <label class="form-label">${escapeHtml(labels.cash)} (HKD)</label>
-          <input type="text" class="form-input num" id="ysCash" value="${row.cash || 0}" />
+          <label class="form-label">${escapeHtml(labels.cash)}</label>
+          <div class="amt-currency-row">
+            <select class="amt-curr-select" id="ysCashCurr">${currencyOptionsHtml("HKD")}</select>
+            <input type="text" class="amt-value-input num" id="ysCash" value="${row.cash || 0}" />
+          </div>
+          <div class="tri-fx-wrap num" id="ysCashTri"></div>
         </div>
       `,
       footerHtml: `
@@ -2191,15 +2525,30 @@
         <button class="btn btn-primary" id="ysSave">保存</button>
       `,
       onMount: () => {
+        const fields = [
+          { inp: "ysCol1", curr: "ysCol1Curr", tri: "ysCol1Tri" },
+          { inp: "ysCol2", curr: "ysCol2Curr", tri: "ysCol2Tri" },
+          { inp: "ysCash", curr: "ysCashCurr", tri: "ysCashTri" }
+        ];
+        fields.forEach((f) => {
+          const iEl = document.getElementById(f.inp);
+          const cEl = document.getElementById(f.curr);
+          const tEl = document.getElementById(f.tri);
+          const refresh = () => renderTriCurrencyBar(tEl, iEl.value, cEl.value, { compact: true });
+          iEl.addEventListener("input", refresh);
+          cEl.addEventListener("change", refresh);
+          refresh();
+        });
+
         document.getElementById("ysCancel").addEventListener("click", closeModal);
         document.getElementById("ysSave").addEventListener("click", () => {
           const d = evalAmountExpr(document.getElementById("ysCol1").value);
           const z = evalAmountExpr(document.getElementById("ysCol2").value);
           const c = evalAmountExpr(document.getElementById("ysCash").value);
           if (!d.ok || !z.ok || !c.ok) return showToast("请输入有效数字或公式", "error");
-          row.col1 = d.value;
-          row.col2 = z.value;
-          row.cash = c.value;
+          row.col1 = Math.round(toHkd(d.value, document.getElementById("ysCol1Curr").value) * 100) / 100;
+          row.col2 = Math.round(toHkd(z.value, document.getElementById("ysCol2Curr").value) * 100) / 100;
+          row.cash = Math.round(toHkd(c.value, document.getElementById("ysCashCurr").value) * 100) / 100;
           delete row.duweiqing;
           delete row.zhangjiguo;
           closeModal();
@@ -2678,10 +3027,16 @@
             <input type="number" step="0.001" class="form-input num" id="bCoupon" value="${b.couponRate}" />
           </div>
           <div class="form-group">
-            <label class="form-label">当前市值 (USD)</label>
-            <input type="number" step="0.01" class="form-input num" id="bMv" value="${b.marketValue}" />
+            <label class="form-label">当前市值（选币种 · 自动换算三币）</label>
+            <div class="amt-currency-row">
+              <select class="amt-curr-select" id="bMvCurr" aria-label="市值货币">
+                ${currencyOptionsHtml("USD")}
+              </select>
+              <input type="text" class="amt-value-input num" id="bMv" value="${b.marketValue}" />
+            </div>
           </div>
         </div>
+        <div class="tri-fx-wrap num" id="bMvTriFx" style="margin-top:-6px;margin-bottom:12px;"></div>
         <div class="form-row">
           <div class="form-group">
             <label class="form-label">到期时间 (YYYY-MM-DD)</label>
@@ -2703,7 +3058,12 @@
         <button class="btn btn-primary" id="bSaveBtn">保存债券</button>
       `,
       onMount: () => {
+        const mvEl = document.getElementById("bMv");
+        const mvCurrEl = document.getElementById("bMvCurr");
+        const mvTriEl = document.getElementById("bMvTriFx");
+
         function refreshPreview() {
+          renderTriCurrencyBar(mvTriEl, mvEl.value, mvCurrEl.value, { compact: true });
           const tmp = {
             unitsK: Number(document.getElementById("bUnitsK").value) || 0,
             buyPrice: Number(document.getElementById("bBuyPrice").value) || 0,
@@ -2714,11 +3074,12 @@
           const ann = bondAnnualCouponUsd(tmp);
           const ytm = calcBondYTM(tmp);
           document.getElementById("bondCalcPreview").textContent =
-            `买入成本: $${fmtPlain(cost, 2)} · 每年利息: $${fmtPlain(ann, 2)} · 派息率: ${cost > 0 ? ((ann / cost) * 100).toFixed(2) : "0.00"}% · 预估 YTM: ${ytm.toFixed(2)}%`;
+            `成本 $${fmtPlain(cost, 0)} · 年息 $${fmtPlain(ann, 0)} (≈ HK$${fmtPlain(toHkd(ann, "USD"), 0)} / €${fmtPlain(convertCurrency(ann, "USD", "EUR"), 0)}) · 派息率 ${cost > 0 ? ((ann / cost) * 100).toFixed(2) : "0.00"}% · YTM ${ytm.toFixed(2)}%`;
         }
-        ["bUnitsK", "bBuyPrice", "bCoupon", "bMaturity"].forEach((id) => {
+        ["bUnitsK", "bBuyPrice", "bCoupon", "bMaturity", "bMv"].forEach((id) => {
           document.getElementById(id).addEventListener("input", refreshPreview);
         });
+        mvCurrEl.addEventListener("change", refreshPreview);
         refreshPreview();
 
         document.getElementById("bCancelBtn").addEventListener("click", closeModal);
@@ -2733,6 +3094,8 @@
           const name = document.getElementById("bName").value.trim();
           const issuer = document.getElementById("bIssuer").value.trim();
           if (!name || !issuer) return showToast("请填写产品名与发债公司", "error");
+          const mvRes = evalAmountExpr(mvEl.value);
+          if (!mvRes.ok) return showToast(mvRes.error, "error");
           const months = document.getElementById("bPayMonths").value
             .split(/[,，\s]+/)
             .map((x) => parseInt(x, 10))
@@ -2747,7 +3110,7 @@
           b.unitsK = Number(document.getElementById("bUnitsK").value) || 0;
           b.buyPrice = Number(document.getElementById("bBuyPrice").value) || 100;
           b.couponRate = Number(document.getElementById("bCoupon").value) || 0;
-          b.marketValue = Number(document.getElementById("bMv").value) || 0;
+          b.marketValue = Math.round(convertCurrency(mvRes.value, mvCurrEl.value, "USD") * 100) / 100;
           // If user manually edits MV/cost, clear cached IBKR P&L so formula recalculates cleanly
           delete b.ibkrPnlUsd;
           b.maturity = document.getElementById("bMaturity").value || "2040-01-01";
@@ -2949,8 +3312,13 @@
                     最近同步：${escapeHtml(state.ibkrLastReport.asOfDate)} · 账户 [${escapeHtml((state.ibkrLastReport.accounts || []).join(", "))}] · 匹配债券 ${state.ibkrLastReport.matchedCount} / ${state.bonds.length} 支
                   </div>
                   <div class="num" style="color:var(--ink-secondary);">
-                    IBKR 债券市值 $${fmtPlain(state.ibkrLastReport.totalBondUsd, 2)} · IBKR 债券总盈亏 $${fmtPlain(state.ibkrLastReport.totalBondPnlUsd, 2)} · NAV $${fmtPlain(state.ibkrLastReport.totalNavUsd, 2)}
+                    IBKR 债券市值 $${fmtPlain(state.ibkrLastReport.totalBondUsd, 2)} · IBKR 债券总盈亏 $${fmtPlain(state.ibkrLastReport.totalBondPnlUsd, 2)} · 总净值 $${fmtPlain(state.ibkrLastReport.totalNavUsd, 2)}
                   </div>
+                  ${Array.isArray(state.ibkrLastReport.accountNavs) && state.ibkrLastReport.accountNavs.length ? `
+                    <div class="num" style="margin-top:3px;color:var(--ink-muted);">
+                      分账户净值：${state.ibkrLastReport.accountNavs.map((a) => `${escapeHtml(a.accountId)} $${fmtPlain(a.navUsd, 0)}`).join(" · ")}
+                    </div>
+                  ` : ""}
                   ${state.ibkrLastReport.unmatched && state.ibkrLastReport.unmatched.length ? `
                     <div style="margin-top:4px;color:var(--gold);">
                       未匹配债券 (${state.ibkrLastReport.unmatched.length})：${escapeHtml(state.ibkrLastReport.unmatched.join("；"))}

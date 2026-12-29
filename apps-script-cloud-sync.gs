@@ -325,7 +325,12 @@ function syncFlowYearSheet_(sh, yr) {
       else row.push(v === 0 ? 0 : v);
 
       if (subs && subs.length) {
-        const noteText = subs.map(function (s) { return s.name + ": " + s.amount; }).join("\n");
+        const noteText = subs.map(function (s) {
+          if (s.currency && s.currency !== "HKD" && s.origAmount != null) {
+            return s.name + ": " + s.origAmount + " " + s.currency + " (HK$" + s.amount + ")";
+          }
+          return s.name + ": " + s.amount;
+        }).join("\n");
         notesMap.push({ r: ccStartRow + ccIdx, c: i + 2, note: noteText });
       }
     }
@@ -482,16 +487,35 @@ function mergeFromReadableSheets_(baseState) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
 
   // ---- 1. Merge Flow Year Sheets (any 4-digit year tab) ----
-  // Preserve latest month's IBKR balance if IBKR direct API sync has populated it
-  const prevLatestYrKey = data.flow && data.flow.yearsOrder && data.flow.yearsOrder[0];
-  const prevLatestYr = prevLatestYrKey && data.flow.years[prevLatestYrKey];
-  const prevIbkrLastIdx = prevLatestYr && prevLatestYr.months ? (prevLatestYr.months.length - 1) : -1;
-  const prevIbkrVal = (data.ibkrLastReport && prevLatestYr && prevLatestYr.balances && prevLatestYr.balances.ibkr && prevIbkrLastIdx >= 0)
-    ? prevLatestYr.balances.ibkr[prevIbkrLastIdx]
-    : null;
-  const prevIbkrFormula = (data.ibkrLastReport && prevLatestYr && prevLatestYr.balanceFormulas && prevIbkrLastIdx >= 0)
-    ? prevLatestYr.balanceFormulas["ibkr:" + prevIbkrLastIdx]
-    : null;
+  // Preserve IBKR-synced month(s) if IBKR direct API sync has populated them
+  const preservedIbkrCells = [];
+  if (data.ibkrLastReport && data.flow && data.flow.years) {
+    const targets = [];
+    if (Array.isArray(data.ibkrLastReport.flowTargets) && data.ibkrLastReport.flowTargets.length) {
+      data.ibkrLastReport.flowTargets.forEach(function (t) {
+        if (t && t.year != null && t.monthIdx != null) targets.push({ year: String(t.year), monthIdx: Number(t.monthIdx) });
+      });
+    } else if (data.flow.yearsOrder && data.flow.yearsOrder[0]) {
+      const yk = data.flow.yearsOrder[0];
+      const yo = data.flow.years[yk];
+      if (yo && yo.months && yo.months.length) {
+        targets.push({ year: yk, monthIdx: yo.months.length - 1 });
+      }
+    }
+    targets.forEach(function (t) {
+      const yrObj = data.flow.years[t.year];
+      if (!yrObj || !yrObj.balances) return;
+      const ibkrAcct = (yrObj.bankAccounts || []).find(function (a) {
+        return a.id === "ibkr" || String(a.name || "").toUpperCase().indexOf("IBKR") !== -1;
+      });
+      if (!ibkrAcct || !yrObj.balances[ibkrAcct.id] || t.monthIdx < 0 || t.monthIdx >= yrObj.months.length) return;
+      const val = yrObj.balances[ibkrAcct.id][t.monthIdx];
+      const form = yrObj.balanceFormulas ? yrObj.balanceFormulas[ibkrAcct.id + ":" + t.monthIdx] : null;
+      if (val != null && Number(val) > 0) {
+        preservedIbkrCells.push({ year: t.year, monthIdx: t.monthIdx, acctId: ibkrAcct.id, val: val, formula: form });
+      }
+    });
+  }
 
   ss.getSheets().forEach(function (sh) {
     const title = sh.getName().trim();
@@ -506,17 +530,21 @@ function mergeFromReadableSheets_(baseState) {
   });
   data.flow.yearsOrder.sort(function (a, b) { return Number(b) - Number(a); });
 
-  if (prevIbkrVal != null && prevLatestYrKey && data.flow.years[prevLatestYrKey] && data.flow.years[prevLatestYrKey].balances && data.flow.years[prevLatestYrKey].balances.ibkr) {
-    const targetYr = data.flow.years[prevLatestYrKey];
-    const lastIdx = targetYr.months.length - 1;
-    if (lastIdx >= 0) {
-      targetYr.balances.ibkr[lastIdx] = prevIbkrVal;
-      if (prevIbkrFormula) {
+  preservedIbkrCells.forEach(function (cell) {
+    const targetYr = data.flow.years[cell.year];
+    if (!targetYr || !targetYr.balances) return;
+    const ibkrAcct = (targetYr.bankAccounts || []).find(function (a) {
+      return a.id === cell.acctId || a.id === "ibkr" || String(a.name || "").toUpperCase().indexOf("IBKR") !== -1;
+    });
+    if (!ibkrAcct || !targetYr.balances[ibkrAcct.id]) return;
+    if (cell.monthIdx >= 0 && cell.monthIdx < targetYr.months.length) {
+      targetYr.balances[ibkrAcct.id][cell.monthIdx] = cell.val;
+      if (cell.formula) {
         targetYr.balanceFormulas = targetYr.balanceFormulas || {};
-        targetYr.balanceFormulas["ibkr:" + lastIdx] = prevIbkrFormula;
+        targetYr.balanceFormulas[ibkrAcct.id + ":" + cell.monthIdx] = cell.formula;
       }
     }
-  }
+  });
 
   // ---- 2. Merge Bond & Asset Bond Accounts ----
   const bondSh = ss.getSheetByName("Bond");
@@ -743,7 +771,10 @@ function parseFlowYearSheet_(sh, prevYr) {
         const key = id + ":" + i;
         const f = String(forms[r][i + 1] || "").trim();
         if (f && f.charAt(0) === "=") {
-          cardFormulas[key] = f.slice(1);
+          cardFormulas[key] = f.slice(1)
+            .replace(/GOOGLEFINANCE\("CURRENCY:USDHKD"\)/gi, "USDHKD")
+            .replace(/GOOGLEFINANCE\("CURRENCY:USDEUR"\)/gi, "USDEUR")
+            .replace(/GOOGLEFINANCE\("CURRENCY:CNHHKD"\)/gi, "CNHHKD");
         }
         // Keep sub-items only if their sum still matches the sheet cell total
         if (cardSubItems[key]) {
@@ -778,10 +809,12 @@ function syncIbkrFlex_(ibkrToken, ibkrQueryIdsRaw) {
   }
   const queryIds = String(ibkrQueryIdsRaw).split(/[,，\s]+/).filter(Boolean);
   const allPositions = [];
+  const accountNavs = [];
   let totalNavUsd = 0;
   let totalStockUsd = 0;
   let totalBondUsd = 0;
   let totalCashUsd = 0;
+  let eqStockFallbackUsd = 0;
   const accountsSeen = {};
   let asOfDate = "";
 
@@ -822,23 +855,53 @@ function syncIbkrFlex_(ibkrToken, ibkrQueryIdsRaw) {
     statements.forEach(function (stmt) {
       const acctId = stmt.getAttribute("accountId") ? stmt.getAttribute("accountId").getValue() : qId;
       accountsSeen[acctId] = true;
-      if (stmt.getAttribute("toDate")) asOfDate = stmt.getAttribute("toDate").getValue();
+      const stmtToDate = stmt.getAttribute("toDate") ? stmt.getAttribute("toDate").getValue() : "";
+      if (stmtToDate && (!asOfDate || stmtToDate > asOfDate)) asOfDate = stmtToDate;
 
-      // NAV summary
+      let acctNav = 0;
+      let acctCash = 0;
+      let acctStock = 0;
+      let acctBond = 0;
+      let acctReportDate = stmtToDate;
+
+      // NAV summary: explicitly sort by reportDate ascending and prefer BASE_SUMMARY on max date
       const eqParent = stmt.getChild("EquitySummaryInBase");
       if (eqParent) {
         const eqRows = eqParent.getChildren("EquitySummaryByReportDateInBase");
         if (eqRows.length) {
-          const latest = eqRows[eqRows.length - 1];
-          const nav = Number(latest.getAttribute("total") && latest.getAttribute("total").getValue()) || 0;
-          const cash = Number(latest.getAttribute("cash") && latest.getAttribute("cash").getValue()) || 0;
-          totalNavUsd += nav;
-          totalCashUsd += cash;
+          const parsedEq = eqRows.map(function (r) {
+            const ga = function (k) { return r.getAttribute(k) ? r.getAttribute(k).getValue() : ""; };
+            return {
+              reportDate: ga("reportDate"),
+              currency: ga("currency"),
+              total: Number(ga("total")) || 0,
+              cash: Number(ga("cash")) || 0,
+              stock: Number(ga("stock")) || 0,
+              bond: Number(ga("bond")) || 0
+            };
+          });
+          parsedEq.sort(function (a, b) {
+            if (a.reportDate !== b.reportDate) return a.reportDate < b.reportDate ? -1 : 1;
+            if (a.currency === "BASE_SUMMARY" && b.currency !== "BASE_SUMMARY") return 1;
+            if (b.currency === "BASE_SUMMARY" && a.currency !== "BASE_SUMMARY") return -1;
+            return 0;
+          });
+          const latest = parsedEq[parsedEq.length - 1];
+          acctNav = latest.total;
+          acctCash = latest.cash;
+          acctStock = latest.stock;
+          acctBond = latest.bond;
+          if (latest.reportDate) {
+            acctReportDate = latest.reportDate;
+            if (!asOfDate || latest.reportDate > asOfDate) asOfDate = latest.reportDate;
+          }
         }
       }
 
       // Open Positions (use SUMMARY rows when present to avoid LOT double-counting)
       const posParent = stmt.getChild("OpenPositions");
+      let posBondSum = 0;
+      let posStockSum = 0;
       if (posParent) {
         const rawPos = posParent.getChildren("OpenPosition");
         const hasSummary = rawPos.some(function (p) {
@@ -852,8 +915,13 @@ function syncIbkrFlex_(ibkrToken, ibkrQueryIdsRaw) {
           const mv = Number(getAttr("positionValue")) || 0;
           const cost = Number(getAttr("costBasisMoney")) || 0;
           const pnl = Number(getAttr("fifoPnlUnrealized"));
-          if (cat === "BOND") totalBondUsd += mv;
-          else if (cat === "STK" || cat === "ETF") totalStockUsd += mv;
+          if (cat === "BOND") {
+            totalBondUsd += mv;
+            posBondSum += mv;
+          } else if (cat === "STK" || cat === "ETF") {
+            totalStockUsd += mv;
+            posStockSum += mv;
+          }
           allPositions.push({
             accountId: acctId,
             assetCategory: cat,
@@ -873,35 +941,52 @@ function syncIbkrFlex_(ibkrToken, ibkrQueryIdsRaw) {
         });
       }
 
-      // Fallback Cash from CashReport if EquitySummaryInBase did not report cash
-      if (totalCashUsd === 0) {
+      // Per-account fallback Cash from CashReport
+      if (acctCash === 0) {
         const cashParent = stmt.getChild("CashReport");
         if (cashParent) {
           cashParent.getChildren("CashReportCurrency").forEach(function (cr) {
             const curr = cr.getAttribute("currency") ? cr.getAttribute("currency").getValue() : "";
             if (curr === "BASE_SUMMARY") {
-              totalCashUsd += Number(cr.getAttribute("endingCash") && cr.getAttribute("endingCash").getValue()) || 0;
+              acctCash += Number(cr.getAttribute("endingCash") && cr.getAttribute("endingCash").getValue()) || 0;
             }
           });
         }
       }
 
-      // Fallback NAV from ChangeInNAV if EquitySummaryInBase was not included in Flex Query
-      if (totalNavUsd === 0) {
+      // Per-account fallback NAV from ChangeInNAV
+      if (acctNav === 0) {
         const navEl = stmt.getChild("ChangeInNAV");
         if (navEl && navEl.getAttribute("endingValue")) {
-          totalNavUsd += Number(navEl.getAttribute("endingValue").getValue()) || 0;
+          acctNav = Number(navEl.getAttribute("endingValue").getValue()) || 0;
         }
       }
+
+      const effAcctNav = acctNav > 0 ? acctNav : (posBondSum + posStockSum + acctCash);
+      totalNavUsd += effAcctNav;
+      totalCashUsd += acctCash;
+      eqStockFallbackUsd += acctStock;
+      accountNavs.push({
+        accountId: acctId,
+        reportDate: acctReportDate,
+        navUsd: Math.round(effAcctNav * 100) / 100,
+        cashUsd: Math.round(acctCash * 100) / 100,
+        stockUsd: Math.round((posStockSum || acctStock) * 100) / 100,
+        bondUsd: Math.round((posBondSum || acctBond) * 100) / 100
+      });
     });
   });
 
+  if (totalStockUsd === 0 && eqStockFallbackUsd > 0) {
+    totalStockUsd = eqStockFallbackUsd;
+  }
   const effectiveNavUsd = totalNavUsd > 0 ? totalNavUsd : (totalBondUsd + totalStockUsd + totalCashUsd);
 
   return {
     ok: true,
     asOfDate: asOfDate || new Date().toISOString().slice(0, 10),
     accounts: Object.keys(accountsSeen),
+    accountNavs: accountNavs,
     totalNavUsd: Math.round(effectiveNavUsd * 100) / 100,
     reportedNavUsd: Math.round(totalNavUsd * 100) / 100,
     totalBondUsd: Math.round(totalBondUsd * 100) / 100,
