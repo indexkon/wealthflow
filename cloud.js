@@ -385,49 +385,6 @@ window.CloudEngine = (function () {
     return json;
   }
 
-  // ---- Credit Card Auto-Ledger: Test/Send Notification OR Scan Gmail Bank Alerts ----
-  async function sendCardTxNotification(payload, cfg = loadConfig()) {
-    if (!cfg.gsEndpoint || !cfg.gsEndpoint.trim().startsWith("http") || !cfg.gsToken) {
-      throw new Error("请先连接云端 Apps Script");
-    }
-    const res = await fetchWithTimeout(cfg.gsEndpoint.trim(), {
-      method: "POST",
-      redirect: "follow",
-      headers: { "Content-Type": "text/plain;charset=utf-8" },
-      body: JSON.stringify({
-        action: "record_card_tx",
-        token: cfg.gsToken.trim(),
-        ...payload
-      })
-    }, 20000);
-    const json = await res.json();
-    if (!res.ok || json.ok === false) {
-      throw new Error(json.error || `自动记账请求失败 (${res.status})`);
-    }
-    return json;
-  }
-
-  async function scanGmailCardAlerts(cfg = loadConfig()) {
-    if (!cfg.gsEndpoint || !cfg.gsEndpoint.trim().startsWith("http") || !cfg.gsToken) {
-      throw new Error("请先连接云端 Apps Script");
-    }
-    const res = await fetchWithTimeout(cfg.gsEndpoint.trim(), {
-      method: "POST",
-      redirect: "follow",
-      headers: { "Content-Type": "text/plain;charset=utf-8" },
-      body: JSON.stringify({
-        action: "scan_gmail_cards",
-        token: cfg.gsToken.trim()
-      })
-    }, 30000);
-    const json = await res.json();
-    if (!res.ok || json.ok === false) {
-      throw new Error(json.error || `Gmail 扫描失败 (${res.status})`);
-    }
-    addLog("ok", `Gmail 银行邮件扫描完成：新增 ${json.recordedCount || 0} 笔，去重 ${json.duplicateCount || 0} 笔`);
-    return json;
-  }
-
   function scheduleAutoSync(data) {
     const cfg = loadConfig();
     if (!cfg.enabled || !cfg.autoSync || !isConfigured(cfg)) {
@@ -493,8 +450,6 @@ window.CloudEngine = (function () {
     pullFromCloud,
     saveIbkrConfigToServer,
     syncIbkrFlex,
-    sendCardTxNotification,
-    scanGmailCardAlerts,
     scheduleAutoSync,
     fetchLiveFxRates,
     getLogs,

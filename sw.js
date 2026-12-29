@@ -1,4 +1,4 @@
-const CACHE_NAME = "wealthflow-pwa-v11";
+const CACHE_NAME = "wealthflow-pwa-v12";
 const ASSETS = [
   "./",
   "./index.html",

@@ -1389,7 +1389,6 @@
                 const key = `${cc.id}:${mIdx}`;
                 const formula = (yr.cardFormulas || {})[key] || "";
                 const subItems = (yr.cardSubItems || {})[key] || [];
-                const txList = (yr.cardTxLog || {})[key] || [];
 
                 return `
                   <div class="ledger-row ${valHkd === 0 ? "zero-row" : ""}" data-edit-card="${cc.id}">
@@ -1398,7 +1397,6 @@
                       <div style="min-width:0;flex:1;">
                         <div class="ledger-name">
                           <span>${escapeHtml(cc.name)}</span>
-                          ${txList.length ? `<span class="tag tag-flow-live">${txList.length}笔自动</span>` : ""}
                           ${!subItems.length && formula ? `<span class="tag tag-formula">=${escapeHtml(formula)}</span>` : ""}
                         </div>
                         ${subItems.length ? `
@@ -1635,8 +1633,6 @@
     const savedTpl = (state.flow.cardTemplates && state.flow.cardTemplates[id]) || [];
     const defaultSuggestions = !isBank ? BankIcons.getCardSuggestions(item.name, id) : [];
     const allCardChips = Array.from(new Set([...savedTpl, ...defaultSuggestions]));
-    const txLogList = (!isBank && yr.cardTxLog && Array.isArray(yr.cardTxLog[cellKey])) ? yr.cardTxLog[cellKey] : [];
-    const txSourceLabel = (s) => ({ wallet: "Wallet", sms: "短信", gmail: "邮件", push: "推送" }[s] || "自动");
 
     openModal({
       title: `${ui.flowYear} ${monthLabel} · ${item.name} (${isBank ? "结余" : "账单"})`,
@@ -1669,32 +1665,6 @@
               ${allCardChips.map((name) => `<button type="button" class="quick-chip" data-add-chip="${escapeHtml(name)}">+ ${escapeHtml(name)}</button>`).join("")}
             </div>
           </div>
-
-          ${txLogList.length ? `
-            <div class="tx-log-box">
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-                <span style="font-size:12px;font-weight:700;color:var(--ink);">自动记账流水 (${txLogList.length} 笔)</span>
-                <span class="num" style="font-size:11px;color:var(--ink-muted);">合计 HK$${fmtPlain(txLogList.reduce((s, t) => s + (Number(t.amountHkd) || 0), 0), 2)}</span>
-              </div>
-              ${txLogList.map((tx) => `
-                <div class="tx-log-item">
-                  <div class="tx-log-left">
-                    <div class="tx-log-merchant">${escapeHtml(tx.merchant || "刷卡消费")}</div>
-                    <div class="tx-log-meta num">
-                      <span>${escapeHtml(tx.dateStr || "")}</span>
-                      ${tx.subCard ? `<span class="tag tag-individual">${escapeHtml(tx.subCard)}</span>` : ""}
-                      <span class="tag tag-rating">${escapeHtml(txSourceLabel(tx.source))}</span>
-                      ${tx.currency && tx.currency !== "HKD" ? `<span>${escapeHtml(tx.currency)} ${fmtPlain(tx.origAmount, 2)}</span>` : ""}
-                    </div>
-                  </div>
-                  <div class="tx-log-right num">
-                    <strong style="font-size:12.5px;color:var(--rose);">HK$${fmtPlain(tx.amountHkd, 2)}</strong>
-                    <button type="button" class="icon-btn" data-del-auto-tx="${escapeHtml(tx.id)}" title="删除此笔并扣减账单" style="width:26px;height:26px;color:var(--rose);font-size:14px;">×</button>
-                  </div>
-                </div>
-              `).join("")}
-            </div>
-          ` : ""}
         ` : ""}
       `,
       footerHtml: `
@@ -1845,35 +1815,6 @@
               syncTotalFromSubCards();
               const amtInputs = document.querySelectorAll("[data-sub-amt]");
               if (amtInputs.length) amtInputs[amtInputs.length - 1].focus();
-            });
-          });
-
-          document.querySelectorAll("[data-del-auto-tx]").forEach((btn) => {
-            btn.addEventListener("click", () => {
-              const txId = btn.dataset.delAutoTx;
-              const arr = (yr.cardTxLog && yr.cardTxLog[cellKey]) || [];
-              const idx = arr.findIndex((t) => t.id === txId);
-              if (idx < 0) return;
-              const removed = arr.splice(idx, 1)[0];
-              const deduct = Number(removed.amountHkd) || 0;
-              if (!arr.length && yr.cardTxLog) delete yr.cardTxLog[cellKey];
-              if (yr.cardBills[id]) {
-                yr.cardBills[id][mIdx] = Math.max(0, Math.round(((Number(yr.cardBills[id][mIdx]) || 0) - deduct) * 100) / 100);
-              }
-              if (removed.subCard && yr.cardSubItems && Array.isArray(yr.cardSubItems[cellKey])) {
-                const sc = yr.cardSubItems[cellKey].find((s) => s.name === removed.subCard);
-                if (sc) {
-                  sc.amount = Math.max(0, Math.round(((Number(sc.amount) || 0) - deduct) * 100) / 100);
-                  sc.origAmount = sc.amount;
-                  if (sc.amount === 0) {
-                    yr.cardSubItems[cellKey] = yr.cardSubItems[cellKey].filter((s) => s !== sc);
-                  }
-                  if (!yr.cardSubItems[cellKey].length) delete yr.cardSubItems[cellKey];
-                }
-              }
-              if (yr.cardFormulas) delete yr.cardFormulas[cellKey];
-              commitState(`已删除 ${removed.merchant || "该笔"} (-HK$${fmtPlain(deduct, 2)})`);
-              openEditFlowAmountModal("card", id, mIdx);
             });
           });
         }
@@ -3903,49 +3844,6 @@
             </div>
           </details>
 
-          <!-- Android Credit Card Auto-Ledger (Google Wallet + Bank Push/SMS + Gmail) -->
-          <details style="margin-bottom:14px;padding:10px 12px;border-radius:12px;background:var(--surface-subtle);border:1px solid var(--border);">
-            <summary style="cursor:pointer;font-size:12.5px;font-weight:700;color:var(--ink);">信用卡自动记账 (Google Wallet + 通知/短信 + Gmail)</summary>
-            <div style="margin-top:10px;">
-              <div class="form-hint" style="margin-top:0;margin-bottom:10px;">
-                支持安卓 <strong>MacroDroid</strong> 监听 <strong>Google Wallet / 银行推送 / 短信</strong>，配合 Apps Script 定时扫 <strong>Gmail</strong>，三通道自动去重（15分钟内同卡同金额只记 1 笔）并直接累加到当月信用卡账单。
-              </div>
-
-              <!-- Card Last-4 Digits Mapping -->
-              <div style="margin-bottom:12px;padding:9px 10px;border-radius:10px;background:#fff;border:1px solid var(--border);">
-                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
-                  <span style="font-size:12px;font-weight:700;color:var(--ink);">卡尾号映射（强烈建议配置，Google Wallet 精准识卡）</span>
-                  <button type="button" class="btn btn-sm btn-ghost" id="addLast4MapBtn">+ 添加尾号</button>
-                </div>
-                <div id="last4MapList"></div>
-              </div>
-
-              <!-- MacroDroid Webhook Template -->
-              <div style="margin-bottom:12px;padding:9px 10px;border-radius:10px;background:#fff;border:1px solid var(--border);">
-                <div style="font-size:12px;font-weight:700;color:var(--ink);margin-bottom:6px;">MacroDroid 一键复制模板</div>
-                <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
-                  <button type="button" class="btn btn-sm btn-ghost" id="copyMdUrlBtn">复制接口 URL</button>
-                  <button type="button" class="btn btn-sm btn-ghost" id="copyMdPushJsonBtn">复制「通知/Wallet」JSON</button>
-                  <button type="button" class="btn btn-sm btn-ghost" id="copyMdSmsJsonBtn">复制「短信 SMS」JSON</button>
-                </div>
-                <div style="font-size:11px;color:var(--ink-muted);line-height:1.55;">
-                  MacroDroid 动作选 <strong>HTTP 请求 (POST)</strong> → 粘贴 URL → 内容类型选 <code>application/json</code> → 正文粘贴上面对应 JSON 即可（已自动带入您的 SYNC_TOKEN）。
-                </div>
-              </div>
-
-              <!-- Test Notification & Manual Gmail Scan -->
-              <div style="padding:9px 10px;border-radius:10px;background:#fff;border:1px solid var(--border);">
-                <div style="font-size:12px;font-weight:700;color:var(--ink);margin-bottom:6px;">在线测试 & 立即扫描 Gmail</div>
-                <input type="text" class="form-input" id="testCardNotifInput" value="HK$45.00 with HSBC Red •••• 1234 at Starbucks" placeholder="粘贴任意通知或短信文案测试解析" style="margin-bottom:8px;font-size:12px;" />
-                <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                  <button type="button" class="btn btn-sm btn-ghost" id="testCardParseBtn">模拟解析 (不入账)</button>
-                  <button type="button" class="btn btn-sm btn-primary" id="scanGmailNowBtn">立即扫描 Gmail 银行邮件</button>
-                </div>
-                <div id="testCardParseOut" style="margin-top:6px;font-size:11.5px;color:var(--ink-secondary);"></div>
-              </div>
-            </div>
-          </details>
-
           <!-- Native Mobile App (PWA) Install Guide -->
           <div style="padding:10px 12px;border-radius:12px;background:var(--accent-soft);border:1px solid rgba(37,99,235,0.16);margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
             <div style="min-width:0;flex:1;">
@@ -4119,179 +4017,6 @@
           const openBdBtn = document.getElementById("cloudOpenIbkrBdBtn");
           if (openBdBtn) {
             openBdBtn.addEventListener("click", openIbkrBreakdownModal);
-          }
-
-          // ---- Credit Card Auto-Ledger UI Wiring (Last-4 Map, MacroDroid Copy, Test & Gmail Scan) ----
-          const latestYr = state.flow.years[state.flow.yearsOrder[0]];
-          const ccChoices = (latestYr && latestYr.creditCards) || [];
-          state.flow.cardLast4Map = state.flow.cardLast4Map || {};
-          let last4Rows = Object.entries(state.flow.cardLast4Map).map(([last4, info]) => ({
-            last4,
-            bankId: (info && info.bankId) || (ccChoices[0] && ccChoices[0].id) || "",
-            subCard: (info && info.subCard) || ""
-          }));
-
-          function saveLast4Map() {
-            const nextMap = {};
-            last4Rows.forEach((r) => {
-              const k = String(r.last4 || "").replace(/[^0-9]/g, "").slice(-4);
-              if (k.length === 4 && r.bankId) {
-                const ccObj = ccChoices.find((c) => c.id === r.bankId);
-                nextMap[k] = { bankId: r.bankId, bankName: ccObj ? ccObj.name : r.bankId, subCard: (r.subCard || "").trim() };
-              }
-            });
-            state.flow.cardLast4Map = nextMap;
-            CloudEngine.saveLocalData(state);
-            CloudEngine.scheduleAutoSync(state);
-          }
-
-          function renderLast4Map() {
-            const listEl = document.getElementById("last4MapList");
-            if (!listEl) return;
-            if (!last4Rows.length) {
-              listEl.innerHTML = `<div style="font-size:11px;color:var(--ink-faint);">暂无尾号映射，点击「+ 添加尾号」绑定常用卡片后 4 位（如 1234 → 匯豐 → Red卡）。</div>`;
-              return;
-            }
-            listEl.innerHTML = last4Rows.map((r, idx) => `
-              <div class="last4-row">
-                <input type="text" maxlength="4" class="form-input num" data-l4-code="${idx}" value="${escapeHtml(r.last4)}" placeholder="后4位" />
-                <select class="form-select" data-l4-bank="${idx}">
-                  ${ccChoices.map((c) => `<option value="${escapeHtml(c.id)}" ${c.id === r.bankId ? "selected" : ""}>${escapeHtml(c.name)}</option>`).join("")}
-                </select>
-                <input type="text" class="form-input last4-sub" data-l4-sub="${idx}" value="${escapeHtml(r.subCard)}" placeholder="子卡名(如 Red卡)" />
-                <button type="button" class="icon-btn" data-l4-del="${idx}" style="width:28px;height:28px;color:var(--rose);">×</button>
-              </div>
-            `).join("");
-            listEl.querySelectorAll("[data-l4-code]").forEach((el) => {
-              el.addEventListener("input", () => { last4Rows[Number(el.dataset.l4Code)].last4 = el.value; saveLast4Map(); });
-            });
-            listEl.querySelectorAll("[data-l4-bank]").forEach((el) => {
-              el.addEventListener("change", () => { last4Rows[Number(el.dataset.l4Bank)].bankId = el.value; saveLast4Map(); });
-            });
-            listEl.querySelectorAll("[data-l4-sub]").forEach((el) => {
-              el.addEventListener("input", () => { last4Rows[Number(el.dataset.l4Sub)].subCard = el.value; saveLast4Map(); });
-            });
-            listEl.querySelectorAll("[data-l4-del]").forEach((btn) => {
-              btn.addEventListener("click", () => {
-                last4Rows.splice(Number(btn.dataset.l4Del), 1);
-                saveLast4Map();
-                renderLast4Map();
-              });
-            });
-          }
-          renderLast4Map();
-
-          const addLast4Btn = document.getElementById("addLast4MapBtn");
-          if (addLast4Btn) {
-            addLast4Btn.addEventListener("click", () => {
-              last4Rows.push({ last4: "", bankId: (ccChoices[0] && ccChoices[0].id) || "", subCard: "" });
-              renderLast4Map();
-            });
-          }
-
-          const copyMdUrlBtn = document.getElementById("copyMdUrlBtn");
-          if (copyMdUrlBtn) {
-            copyMdUrlBtn.addEventListener("click", () => {
-              const ep = (cfg.gsEndpoint || CloudEngine.PRESET_GS_ENDPOINT || "").trim();
-              navigator.clipboard.writeText(ep)
-                .then(() => showToast("已复制 Apps Script 接口 URL", "success"))
-                .catch(() => showToast("复制失败，请手动复制上方 URL", "error"));
-            });
-          }
-
-          const copyMdPushBtn = document.getElementById("copyMdPushJsonBtn");
-          if (copyMdPushBtn) {
-            copyMdPushBtn.addEventListener("click", () => {
-              const bodyStr = JSON.stringify({
-                action: "record_card_tx",
-                token: cfg.gsToken || "YOUR_SYNC_TOKEN",
-                source: "wallet",
-                appName: "{not_app_name}",
-                title: "{not_title}",
-                text: "{notification}"
-              }, null, 2);
-              navigator.clipboard.writeText(bodyStr)
-                .then(() => showToast("已复制 MacroDroid 通知/Wallet 请求体", "success"))
-                .catch(() => showToast("复制失败", "error"));
-            });
-          }
-
-          const copyMdSmsBtn = document.getElementById("copyMdSmsJsonBtn");
-          if (copyMdSmsBtn) {
-            copyMdSmsBtn.addEventListener("click", () => {
-              const bodyStr = JSON.stringify({
-                action: "record_card_tx",
-                token: cfg.gsToken || "YOUR_SYNC_TOKEN",
-                source: "sms",
-                appName: "{sms_number}",
-                title: "SMS",
-                text: "{sms_message}"
-              }, null, 2);
-              navigator.clipboard.writeText(bodyStr)
-                .then(() => showToast("已复制 MacroDroid 短信请求体", "success"))
-                .catch(() => showToast("复制失败", "error"));
-            });
-          }
-
-          const testParseBtn = document.getElementById("testCardParseBtn");
-          if (testParseBtn) {
-            testParseBtn.addEventListener("click", async () => {
-              const saved = readFormIntoCfg();
-              const rawText = (document.getElementById("testCardNotifInput").value || "").trim();
-              const outEl = document.getElementById("testCardParseOut");
-              if (!rawText) return;
-              testParseBtn.disabled = true;
-              outEl.textContent = "正在调用云端解析...";
-              try {
-                const res = await CloudEngine.sendCardTxNotification({
-                  dryRun: true,
-                  source: "wallet",
-                  appName: "Google Wallet",
-                  title: "Test",
-                  text: rawText
-                }, saved);
-                if (res.skipped) {
-                  outEl.style.color = "var(--gold)";
-                  outEl.textContent = `已忽略：${res.reason}`;
-                } else if (res.parsed) {
-                  const p = res.parsed;
-                  outEl.style.color = "var(--emerald)";
-                  outEl.textContent = `✓ 识别成功：银行[${p.bankKeyHint || "未匹配"}] · 子卡[${p.subCard || "无"}] · 尾号[${p.last4 || "无"}] · 商户[${p.merchant}] · ${p.currency} ${p.origAmount} (≈ HK$${p.amountHkd})`;
-                }
-              } catch (err) {
-                outEl.style.color = "var(--rose)";
-                outEl.textContent = `测试失败（请确认已部署最新版 Apps Script）：${err.message}`;
-              } finally {
-                testParseBtn.disabled = false;
-              }
-            });
-          }
-
-          const scanGmailBtn = document.getElementById("scanGmailNowBtn");
-          if (scanGmailBtn) {
-            scanGmailBtn.addEventListener("click", async () => {
-              const saved = readFormIntoCfg();
-              const outEl = document.getElementById("testCardParseOut");
-              scanGmailBtn.disabled = true;
-              scanGmailBtn.textContent = "正在扫描 Gmail...";
-              try {
-                const res = await CloudEngine.scanGmailCardAlerts(saved);
-                outEl.style.color = "var(--emerald)";
-                outEl.textContent = `✓ 扫描 ${res.scannedThreads || 0} 封邮件：新增记账 ${res.recordedCount || 0} 笔，自动去重 ${res.duplicateCount || 0} 笔`;
-                if (res.recordedCount > 0) {
-                  const remote = await CloudEngine.pullFromCloud(saved, "smart");
-                  if (remote) applyRemoteStatePreservingIbkr(remote);
-                }
-                showToast(`Gmail 扫描完成：新增 ${res.recordedCount || 0} 笔消费`, "success");
-              } catch (err) {
-                outEl.style.color = "var(--rose)";
-                outEl.textContent = `Gmail 扫描失败（需在 Apps Script 运行一次 setupGmailAutoTrigger 授权）：${err.message}`;
-                showToast(err.message, "error");
-              } finally {
-                scanGmailBtn.disabled = false;
-                scanGmailBtn.textContent = "立即扫描 Gmail 银行邮件";
-              }
-            });
           }
 
           const lockBtn = document.getElementById("lockDeviceBtn");
