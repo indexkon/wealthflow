@@ -134,8 +134,18 @@ function doPost(e) {
   const lock = LockService.getScriptLock();
   try {
     lock.waitLock(15000);
-    const raw = (e && e.postData && e.postData.contents) || "{}";
-    const body = JSON.parse(raw);
+    const raw = (e && e.postData && e.postData.contents) || "";
+    let body = {};
+    if (raw && raw.trim().charAt(0) === "{") {
+      try {
+        body = JSON.parse(raw);
+      } catch (parseErr) {
+        // Tolerate raw newlines inside MacroDroid {notification}/{sms_message} substitutions
+        body = JSON.parse(raw.replace(/\r?\n/g, " "));
+      }
+    } else if (e && e.parameter && Object.keys(e.parameter).length) {
+      body = e.parameter;
+    }
 
     if (!verifyToken_(body.token)) {
       return jsonOut_({ ok: false, error: "Invalid sync token (密钥校验失败)" });
@@ -149,6 +159,14 @@ function doPost(e) {
       if (newQids) sp.setProperty("IBKR_QUERY_IDS", newQids);
       const ibkr = getIbkrServerCreds_();
       return jsonOut_({ ok: true, ibkrManaged: ibkr.configured, ibkrQueryCount: ibkr.queryCount });
+    }
+
+    if (body.action === "record_card_tx") {
+      return jsonOut_(recordCardTxFromWebhook_(body));
+    }
+
+    if (body.action === "scan_gmail_cards") {
+      return jsonOut_(scanBankEmailsInternal_());
     }
 
     if (body.action === "sync_ibkr") {
@@ -767,6 +785,7 @@ function parseFlowYearSheet_(sh, prevYr) {
   const cardBills = {};
   const cardFormulas = {};
   const cardSubItems = (prevYr && prevYr.cardSubItems) ? JSON.parse(JSON.stringify(prevYr.cardSubItems)) : {};
+  const cardTxLog = (prevYr && prevYr.cardTxLog) ? JSON.parse(JSON.stringify(prevYr.cardTxLog)) : {};
   const comments = new Array(months.length).fill("");
 
   let section = "bank"; // bank | after_total | card
@@ -833,6 +852,7 @@ function parseFlowYearSheet_(sh, prevYr) {
     cardBills: cardBills,
     cardFormulas: cardFormulas,
     cardSubItems: cardSubItems,
+    cardTxLog: cardTxLog,
     comments: comments
   };
 }
@@ -1224,4 +1244,482 @@ function jsonOut_(obj) {
   return ContentService
     .createTextOutput(JSON.stringify(obj))
     .setMimeType(ContentService.MimeType.JSON);
+}
+
+// =========================================================================
+// 3-Channel Credit Card Auto-Ledger (Google Wallet + Bank Push/SMS + Gmail)
+// =========================================================================
+const CARD_TX_SHEET = "_CardTxLog";
+const GMAIL_PROCESSED_LABEL = "WealthFlow/已记账";
+
+/**
+ * 在 Apps Script 编辑器中选中本函数运行一次：
+ * 1. 自动授权 Gmail 读写权限；
+ * 2. 自动创建每 10 分钟运行一次 scanBankEmails() 的定时触发器（不会重复创建）。
+ */
+function setupGmailAutoTrigger() {
+  getOrCreateGmailLabel_(GMAIL_PROCESSED_LABEL);
+  const existing = ScriptApp.getProjectTriggers();
+  const hasTrigger = existing.some(function (t) { return t.getHandlerFunction() === "scanBankEmails"; });
+  if (!hasTrigger) {
+    ScriptApp.newTrigger("scanBankEmails").timeBased().everyMinutes(10).create();
+  }
+  const res = scanBankEmailsInternal_();
+  Logger.log("Gmail Auto Trigger ready: " + JSON.stringify(res));
+}
+
+function scanBankEmails() {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(15000);
+    scanBankEmailsInternal_();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function getOrCreateGmailLabel_(name) {
+  let lbl = GmailApp.getUserLabelByName(name);
+  if (!lbl) lbl = GmailApp.createLabel(name);
+  return lbl;
+}
+
+function getFxRatesToHkd_(stateData) {
+  const cache = CacheService.getScriptCache();
+  const cached = cache.get("wf_fx_hkd_v1");
+  if (cached) {
+    try { return JSON.parse(cached); } catch (e) {}
+  }
+  const fx = (stateData && stateData.fx) || {};
+  const usdHkd = Number(fx.USDHKD) || 7.8;
+  const usdEur = Number(fx.USDEUR) || 0.93;
+  const cnhHkd = Number(fx.CNHHKD) || 1.1;
+  const fallback = {
+    HKD: 1, USD: usdHkd, EUR: usdHkd / usdEur, CNY: cnhHkd, CNH: cnhHkd, RMB: cnhHkd,
+    JPY: 0.052, GBP: 9.85, SGD: 5.8, TWD: 0.24, MOP: 0.97, AUD: 5.1, CAD: 5.6, KRW: 0.0056
+  };
+  try {
+    const res = UrlFetchApp.fetch("https://open.er-api.com/v6/latest/HKD", { muteHttpExceptions: true });
+    if (res.getResponseCode() === 200) {
+      const json = JSON.parse(res.getContentText());
+      if (json && json.rates) {
+        const map = { HKD: 1 };
+        Object.keys(json.rates).forEach(function (code) {
+          const r = Number(json.rates[code]);
+          if (r > 0) map[code] = 1 / r;
+        });
+        if (map.CNY) { map.CNH = map.CNY; map.RMB = map.CNY; }
+        cache.put("wf_fx_hkd_v1", JSON.stringify(map), 21600);
+        return map;
+      }
+    }
+  } catch (e) {}
+  return fallback;
+}
+
+function parseCardNotification_(input, data) {
+  const appName = String(input.appName || "").trim();
+  const title = String(input.title || "").trim();
+  const text = String(input.text || "").trim();
+  const combined = (appName + " " + title + " " + text).replace(/\s+/g, " ").trim();
+  if (!combined) return { skip: true, reason: "空通知内容" };
+
+  // 1. Filter out OTP codes, declined/failed attempts, repayments, statements & marketing noise
+  const noiseRe = /(一次性密碼|一次性密码|驗證碼|验证码|\bOTP\b|one-time password|verification code|security code|被拒|拒絕|拒绝|交易失敗|交易失败|declined|unsuccessful|rejected|已收到.*繳款|已收到.*还款|payment received|thank you for your payment|電子結單已備妥|电子结单已备妥|statement is ready|登入通知|登录通知|logged in)/i;
+  if (noiseRe.test(combined)) {
+    return { skip: true, reason: "非消费通知（验证码/还款/拒绝/提醒）" };
+  }
+
+  // 2. Extract Currency & Amount
+  const currPatterns = [
+    { re: /\b(HKD|HK\$|港幣|港币)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, curr: "HKD", idx: 2 },
+    { re: /\b(USD|US\$|美元|美金)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, curr: "USD", idx: 2 },
+    { re: /(?:EUR|€|歐元|欧元)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, curr: "EUR", idx: 1 },
+    { re: /\b(CNY|CNH|RMB|人民幣|人民币)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, curr: "CNY", idx: 2 },
+    { re: /\b(JPY|日元|日圓)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, curr: "JPY", idx: 2 },
+    { re: /(?:GBP|£|英鎊|英镑)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, curr: "GBP", idx: 1 },
+    { re: /\b(SGD|S\$|坡幣|新幣)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, curr: "SGD", idx: 2 },
+    { re: /\b(TWD|NT\$|台幣|新台幣)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, curr: "TWD", idx: 2 },
+    { re: /\b(MOP|澳門幣|澳门币)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, curr: "MOP", idx: 2 },
+    { re: /\b(AUD|A\$)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, curr: "AUD", idx: 2 },
+    { re: /\b(CAD|C\$)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, curr: "CAD", idx: 2 },
+    { re: /\b(KRW|₩)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i, curr: "KRW", idx: 2 },
+    { re: /¥\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/, curr: "CNY", idx: 1 },
+    { re: /\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/, curr: "HKD", idx: 1 }
+  ];
+
+  let currency = "";
+  let origAmount = 0;
+  for (let i = 0; i < currPatterns.length; i++) {
+    const m = combined.match(currPatterns[i].re);
+    if (m) {
+      const val = Number(String(m[currPatterns[i].idx]).replace(/,/g, ""));
+      if (val > 0) {
+        currency = currPatterns[i].curr;
+        origAmount = Math.round(val * 100) / 100;
+        break;
+      }
+    }
+  }
+  if (!origAmount || origAmount <= 0) {
+    return { skip: true, reason: "未识别到消费金额" };
+  }
+
+  // 3. Extract Card Last 4 Digits
+  let last4 = "";
+  const l4Patterns = [
+    /(?:尾號|尾号|ending\s+in|ending|••••|····|\*{2,4}|x{2,4}|卡號[*•\s]*|卡号[*•\s]*)\s*(\d{4})\b/i,
+    /\((\d{4})\)/
+  ];
+  for (let i = 0; i < l4Patterns.length; i++) {
+    const m = combined.match(l4Patterns[i]);
+    if (m) { last4 = m[1]; break; }
+  }
+
+  // 4. Identify Bank & Sub-Card (Priority 1: user's cardLast4Map; Priority 2: Bank keywords)
+  const cardLast4Map = (data && data.flow && data.flow.cardLast4Map) || {};
+  let bankKeyHint = "";
+  let subCard = "";
+  if (last4 && cardLast4Map[last4]) {
+    bankKeyHint = cardLast4Map[last4].bankId || cardLast4Map[last4].bankName || "";
+    subCard = cardLast4Map[last4].subCard || "";
+  }
+
+  const bankRules = [
+    { key: "hsbc", names: ["匯豐", "汇丰", "HSBC"], re: /\bHSBC\b|滙豐|匯豐|汇丰|\bRed\b.*(?:Card|卡)|EveryMile|Visa Signature|\bPulse\b/i },
+    { key: "boc", names: ["中銀", "中银", "BOC"], re: /\bBOCHK\b|中銀|中银|Bank of China|Chill Card|SOGO|Cheers Card/i },
+    { key: "sc", names: ["渣打", "SC"], re: /渣打|Standard Chartered|SC Mobile|Simply Cash|Cathay Mastercard|國泰.*萬事達|Smart Card/i },
+    { key: "mox", names: ["MOX"], re: /\bMox\b/i },
+    { key: "hsb", names: ["恒生", "恆生", "Hang Seng"], re: /恒生|恆生|Hang Seng|MMPOWER|enJoy/i },
+    { key: "ae", names: ["AE", "AMEX"], re: /\bAMEX\b|American Express|美國運通|美国运通|\bAE\b|Explorer.*Card/i }
+  ];
+
+  if (!bankKeyHint) {
+    for (let i = 0; i < bankRules.length; i++) {
+      if (bankRules[i].re.test(combined)) {
+        bankKeyHint = bankRules[i].key;
+        break;
+      }
+    }
+  }
+
+  if (!subCard) {
+    const subCardRules = [
+      { name: "Red卡", re: /\bRed\b/i },
+      { name: "Visa Signature", re: /Visa Signature|\bVS\b/i },
+      { name: "EveryMile", re: /EveryMile/i },
+      { name: "Pulse银联", re: /\bPulse\b/i },
+      { name: "Visa", re: /\bVisa\b/i },
+      { name: "Mastercard", re: /Mastercard/i },
+      { name: "Cathay", re: /Cathay|國泰|国泰/i },
+      { name: "Simply Cash", re: /Simply Cash/i },
+      { name: "Smart卡", re: /\bSmart\b/i },
+      { name: "MMPOWER", re: /MMPOWER/i },
+      { name: "enJoy", re: /enJoy/i },
+      { name: "Chill卡", re: /\bChill\b/i },
+      { name: "SOGO", re: /\bSOGO\b/i },
+      { name: "Mox Credit", re: /Mox Credit/i },
+      { name: "Explorer", re: /Explorer/i }
+    ];
+    for (let i = 0; i < subCardRules.length; i++) {
+      if (subCardRules[i].re.test(combined)) {
+        subCard = subCardRules[i].name;
+        break;
+      }
+    }
+    if (!subCard && last4) subCard = "尾号" + last4;
+  }
+
+  // 5. Extract Merchant Name
+  let merchant = "";
+  const isWallet = /wallet|pay/i.test(appName);
+  if (isWallet && title && !/google wallet|google pay|付款|支付成功|transaction/i.test(title)) {
+    merchant = title.replace(/\s*(?:HK\$|HKD|US\$|USD|EUR|€|¥|\$)\s*[0-9.,]+.*/i, "").trim();
+  }
+  if (!merchant) {
+    const mPatterns = [
+      /(?:於|于)\s*([^，。,.\n]{2,36}?)\s*(?:簽賬|签账|消費|消费|交易|付款|進行|进行)/,
+      /(?:商戶|商户|Merchant)[:：\s]+([^，。,.\n]{2,36})/i,
+      /\bat\s+([A-Za-z0-9 &'*.\-/]{2,36}?)(?:\s+on\b|\s+for\b|\s+using\b|\s+with\b|[.,!]|$)/i,
+      /(?:向|在)\s*([^，。,.\n]{2,32}?)\s*(?:支付|付款|消費|消费)/
+    ];
+    for (let i = 0; i < mPatterns.length; i++) {
+      const m = combined.match(mPatterns[i]);
+      if (m && m[1]) {
+        merchant = m[1].trim();
+        break;
+      }
+    }
+  }
+  if (!merchant) merchant = (title || text || "刷卡消费").slice(0, 32).trim();
+
+  // 6. Convert to HKD
+  const rates = getFxRatesToHkd_(data);
+  const rateToHkd = Number(rates[currency]) || 1;
+  const amountHkd = Math.round(origAmount * rateToHkd * 100) / 100;
+
+  return {
+    skip: false,
+    bankKeyHint: bankKeyHint,
+    subCard: subCard,
+    last4: last4,
+    merchant: merchant,
+    currency: currency,
+    origAmount: origAmount,
+    amountHkd: amountHkd,
+    source: input.source || (isWallet ? "wallet" : "push"),
+    sourceId: String(input.sourceId || ""),
+    rawSnippet: (title ? (title + " | ") : "") + text.slice(0, 140)
+  };
+}
+
+function resolveCreditCardObj_(yr, bankKeyHint) {
+  if (!yr || !Array.isArray(yr.creditCards) || !yr.creditCards.length) return null;
+  const hint = String(bankKeyHint || "").trim();
+  if (!hint) return null;
+  // Direct ID or exact name match
+  let hit = yr.creditCards.find(function (c) { return c.id === hint || c.name === hint; });
+  if (hit) return hit;
+  const aliasGroups = {
+    hsbc: ["hsbc", "匯豐", "汇丰", "滙豐"],
+    boc: ["boc", "中銀", "中银"],
+    sc: ["sc", "渣打"],
+    mox: ["mox"],
+    hsb: ["hsb", "恒生", "恆生"],
+    ae: ["ae", "amex", "美國運通", "美国运通"]
+  };
+  const hLow = hint.toLowerCase();
+  const aliases = aliasGroups[hLow] || [hLow];
+  hit = yr.creditCards.find(function (c) {
+    const cid = String(c.id || "").toLowerCase();
+    const cname = String(c.name || "").toLowerCase();
+    return aliases.some(function (a) { return cid.indexOf(a) !== -1 || cname.indexOf(a) !== -1; });
+  });
+  return hit || null;
+}
+
+function ingestCardTx_(parsed, data, txDate) {
+  if (!data || !data.flow || !data.flow.years) {
+    return { ok: false, error: "云端账本尚未初始化，请先在网页端上传一次数据" };
+  }
+  const dt = txDate instanceof Date && !isNaN(txDate.getTime()) ? txDate : new Date();
+  const tz = Session.getScriptTimeZone() || "Asia/Hong_Kong";
+  const yStr = Utilities.formatDate(dt, tz, "yyyy");
+  const mNum = parseInt(Utilities.formatDate(dt, tz, "M"), 10); // 1..12
+  const stdMonths = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const mName = stdMonths[mNum - 1];
+  const dateStr = Utilities.formatDate(dt, tz, "MM/dd HH:mm");
+  const ts = dt.getTime();
+
+  let yr = data.flow.years[yStr];
+  if (!yr) {
+    // Fallback to latest available year if current year tab not yet created
+    const fallbackYrKey = data.flow.yearsOrder && data.flow.yearsOrder[0];
+    yr = fallbackYrKey ? data.flow.years[fallbackYrKey] : null;
+  }
+  if (!yr) return { ok: false, error: "未找到对应年份的 Flow 账本" };
+
+  let mIdx = yr.months.findIndex(function (m) {
+    return String(m || "").trim().toLowerCase().indexOf(mName.toLowerCase()) === 0;
+  });
+  if (mIdx < 0) mIdx = yr.months.length - 1;
+
+  const cc = resolveCreditCardObj_(yr, parsed.bankKeyHint);
+  if (!cc) {
+    return {
+      ok: true,
+      recorded: false,
+      unmatchedBank: true,
+      reason: "无法识别所属银行卡（请在 WealthFlow 云端设置中添加卡尾号 " + (parsed.last4 || "XXXX") + " 的映射）",
+      parsed: parsed
+    };
+  }
+
+  const key = cc.id + ":" + mIdx;
+  yr.cardTxLog = yr.cardTxLog || {};
+  yr.cardTxLog[key] = yr.cardTxLog[key] || [];
+  const logArr = yr.cardTxLog[key];
+
+  // Strict Deduplication: same Gmail messageId OR same card + similar HKD amount within 15 minutes
+  const dup = logArr.find(function (t) {
+    if (parsed.sourceId && t.sourceId && t.sourceId === parsed.sourceId) return true;
+    const dtDiff = Math.abs((Number(t.ts) || 0) - ts);
+    if (dtDiff > 15 * 60 * 1000) return false;
+    const amtDiff = Math.abs((Number(t.amountHkd) || 0) - parsed.amountHkd);
+    const tol = Math.max(0.5, parsed.amountHkd * 0.008);
+    if (amtDiff > tol) return false;
+    if (parsed.last4 && t.last4 && parsed.last4 !== t.last4) return false;
+    return true;
+  });
+
+  if (dup) {
+    // Enrich merchant or subCard if the second notification (e.g. Google Wallet vs SMS) had cleaner metadata
+    let enriched = false;
+    if (parsed.merchant && parsed.merchant.length > 2 && (!dup.merchant || dup.merchant === "刷卡消费")) {
+      dup.merchant = parsed.merchant;
+      enriched = true;
+    }
+    if (parsed.subCard && !dup.subCard) {
+      dup.subCard = parsed.subCard;
+      enriched = true;
+    }
+    return { ok: true, recorded: false, duplicate: true, enriched: enriched, tx: dup };
+  }
+
+  const txObj = {
+    id: "tx_" + ts + "_" + Math.floor(Math.random() * 10000),
+    ts: ts,
+    dateStr: dateStr,
+    year: yStr,
+    month: yr.months[mIdx],
+    bankId: cc.id,
+    bankName: cc.name,
+    subCard: parsed.subCard || "",
+    last4: parsed.last4 || "",
+    merchant: parsed.merchant || "刷卡消费",
+    currency: parsed.currency,
+    origAmount: parsed.origAmount,
+    amountHkd: parsed.amountHkd,
+    source: parsed.source || "push",
+    sourceId: parsed.sourceId || "",
+    rawSnippet: parsed.rawSnippet || ""
+  };
+
+  logArr.unshift(txObj);
+
+  // Additively update Flow credit card bill total (preserves any existing manually entered amount!)
+  yr.cardBills = yr.cardBills || {};
+  if (!yr.cardBills[cc.id]) yr.cardBills[cc.id] = new Array(yr.months.length).fill(0);
+  const prevTotal = Number(yr.cardBills[cc.id][mIdx]) || 0;
+  const newTotal = Math.round((prevTotal + txObj.amountHkd) * 100) / 100;
+  yr.cardBills[cc.id][mIdx] = newTotal;
+
+  // Update sub-card bucket cleanly if subItems already active (or cell was previously empty)
+  yr.cardSubItems = yr.cardSubItems || {};
+  const existingSubs = yr.cardSubItems[key];
+  if (txObj.subCard && (Array.isArray(existingSubs) && existingSubs.length > 0 || prevTotal === 0)) {
+    const subs = Array.isArray(existingSubs) ? existingSubs : [];
+    const hitSub = subs.find(function (s) { return String(s.name || "").trim() === txObj.subCard; });
+    if (hitSub) {
+      hitSub.amount = Math.round(((Number(hitSub.amount) || 0) + txObj.amountHkd) * 100) / 100;
+      hitSub.origAmount = hitSub.amount;
+      hitSub.currency = "HKD";
+    } else {
+      subs.push({ name: txObj.subCard, amount: txObj.amountHkd, origAmount: txObj.amountHkd, currency: "HKD" });
+    }
+    yr.cardSubItems[key] = subs;
+    yr.cardFormulas = yr.cardFormulas || {};
+    yr.cardFormulas[key] = subs.map(function (s) { return String(s.amount); }).join("+");
+  } else if (yr.cardFormulas && yr.cardFormulas[key]) {
+    yr.cardFormulas[key] = yr.cardFormulas[key] + "+" + txObj.amountHkd;
+  }
+
+  appendCardTxAuditSheet_(txObj);
+  return { ok: true, recorded: true, duplicate: false, tx: txObj, newCardTotalHkd: newTotal };
+}
+
+function appendCardTxAuditSheet_(tx) {
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    let sh = ss.getSheetByName(CARD_TX_SHEET);
+    if (!sh) {
+      sh = ss.insertSheet(CARD_TX_SHEET);
+      sh.getRange("A1:J1").setValues([["时间", "年份", "月份", "银行", "子卡", "卡尾号", "商户", "原币种", "原金额", "折合HKD"]]);
+      sh.setFrozenRows(1);
+    }
+    sh.insertRowAfter(1);
+    sh.getRange(2, 1, 1, 10).setValues([[
+      tx.dateStr, tx.year, tx.month, tx.bankName, tx.subCard, tx.last4,
+      tx.merchant, tx.currency, tx.origAmount, tx.amountHkd
+    ]]);
+  } catch (e) {}
+}
+
+function recordCardTxFromWebhook_(body) {
+  const data = readCloudState_();
+  if (!data) return { ok: false, error: "云端状态为空，请先在 WealthFlow 点击一次上传初始化" };
+  const parsed = parseCardNotification_({
+    source: body.source || "push",
+    sourceId: body.sourceId || "",
+    appName: body.appName || "",
+    title: body.title || "",
+    text: body.text || ""
+  }, data);
+  if (parsed.skip) {
+    return { ok: true, recorded: false, skipped: true, reason: parsed.reason };
+  }
+  if (body.dryRun) {
+    return { ok: true, recorded: false, dryRun: true, parsed: parsed };
+  }
+  const txDate = body.timestamp ? new Date(body.timestamp) : new Date();
+  const res = ingestCardTx_(parsed, data, txDate);
+  if (res.recorded || res.enriched) {
+    data.updatedAt = new Date().toISOString();
+    writeCloudState_(data);
+    writeToReadableSheets_(data);
+    const props = PropertiesService.getDocumentProperties();
+    props.setProperty("APP_LAST_WRITE_ISO", data.updatedAt);
+    props.setProperty("SHEET_LAST_EDIT_ISO", "");
+  }
+  return res;
+}
+
+function scanBankEmailsInternal_() {
+  const data = readCloudState_();
+  if (!data) return { ok: false, error: "云端状态为空" };
+  const lbl = getOrCreateGmailLabel_(GMAIL_PROCESSED_LABEL);
+  const query = 'newer_than:3d -label:"' + GMAIL_PROCESSED_LABEL + '" (from:hsbc.com.hk OR from:bochk.com OR from:sc.com OR from:hangseng.com OR from:mox.com OR from:americanexpress.com OR from:aexp.com)';
+  const threads = GmailApp.search(query, 0, 30);
+  let recordedCount = 0;
+  let duplicateCount = 0;
+  let skippedCount = 0;
+  const recordedTxs = [];
+
+  threads.forEach(function (thread) {
+    const msgs = thread.getMessages();
+    msgs.forEach(function (msg) {
+      const subject = msg.getSubject() || "";
+      const bodyPlain = (msg.getPlainBody() || "").replace(/\s+/g, " ").slice(0, 1200);
+      const from = msg.getFrom() || "";
+      const parsed = parseCardNotification_({
+        source: "gmail",
+        sourceId: "gmail_" + msg.getId(),
+        appName: from,
+        title: subject,
+        text: bodyPlain
+      }, data);
+      if (parsed.skip) {
+        skippedCount += 1;
+        return;
+      }
+      const res = ingestCardTx_(parsed, data, msg.getDate());
+      if (res.recorded) {
+        recordedCount += 1;
+        recordedTxs.push(res.tx);
+      } else if (res.duplicate) {
+        duplicateCount += 1;
+      } else {
+        skippedCount += 1;
+      }
+    });
+    thread.addLabel(lbl);
+  });
+
+  if (recordedCount > 0) {
+    data.updatedAt = new Date().toISOString();
+    writeCloudState_(data);
+    writeToReadableSheets_(data);
+    const props = PropertiesService.getDocumentProperties();
+    props.setProperty("APP_LAST_WRITE_ISO", data.updatedAt);
+    props.setProperty("SHEET_LAST_EDIT_ISO", "");
+  }
+
+  return {
+    ok: true,
+    scannedThreads: threads.length,
+    recordedCount: recordedCount,
+    duplicateCount: duplicateCount,
+    skippedCount: skippedCount,
+    recordedTxs: recordedTxs
+  };
 }
