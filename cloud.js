@@ -97,12 +97,27 @@ window.CloudEngine = (function () {
     }
   }
 
+  function isDemoPayload(data) {
+    if (!data || typeof data !== "object") return false;
+    if (data.__isDemo) return true;
+    if (data.fx && data.fx.source === "Demo FX") return true;
+    if (data.ibkrAccountTypeMap && (data.ibkrAccountTypeMap.U000DEMO1 || data.ibkrAccountTypeMap.U000DEMO2)) return true;
+    if (data.asset && Array.isArray(data.asset.inflows) && data.asset.inflows.some((x) => x && String(x.id || "").startsWith("demo_inf_"))) return true;
+    if (Array.isArray(data.bonds) && data.bonds.some((b) => b && (String(b.id || "").startsWith("demo_b_") || b.accountId === "U000DEMO1" || b.accountId === "U000DEMO2"))) return true;
+    return false;
+  }
+
   function loadLocalData() {
     try {
       const raw = localStorage.getItem(DATA_KEY);
       if (!raw) return structuredClone(window.INITIAL_FINANCIAL_DATA);
       const parsed = JSON.parse(raw);
       if (!parsed || !parsed.flow || !parsed.asset || !parsed.bonds) {
+        return structuredClone(window.INITIAL_FINANCIAL_DATA);
+      }
+      // Self-heal if an earlier build accidentally cached Demo Mode data in localStorage
+      if (isDemoPayload(parsed)) {
+        try { localStorage.removeItem(DATA_KEY); } catch {}
         return structuredClone(window.INITIAL_FINANCIAL_DATA);
       }
       return parsed;
@@ -112,6 +127,8 @@ window.CloudEngine = (function () {
   }
 
   function saveLocalData(data) {
+    // Hard safety guard: NEVER allow Demo Mode data to overwrite real localStorage
+    if (isDemoPayload(data)) return data;
     data.updatedAt = new Date().toISOString();
     localStorage.setItem(DATA_KEY, JSON.stringify(data));
     return data;
@@ -155,6 +172,10 @@ window.CloudEngine = (function () {
 
   // ---- Provider Push Implementation ----
   async function pushToCloud(data, cfg = loadConfig()) {
+    // Hard safety guard: NEVER allow Demo Mode data to be pushed to cloud or overwrite Google Sheet
+    if (isDemoPayload(data)) {
+      return { ok: false, blockedDemo: true };
+    }
     if (!isConfigured(cfg)) {
       throw new Error("请先填写云端连接配置信息");
     }
@@ -385,7 +406,13 @@ window.CloudEngine = (function () {
     return json;
   }
 
+  function cancelPendingAutoSync() {
+    clearTimeout(debounceTimer);
+    debounceTimer = null;
+  }
+
   function scheduleAutoSync(data) {
+    if (isDemoPayload(data)) return;
     const cfg = loadConfig();
     if (!cfg.enabled || !cfg.autoSync || !isConfigured(cfg)) {
       status = "local";
@@ -396,6 +423,7 @@ window.CloudEngine = (function () {
     status = "syncing";
     notify();
     debounceTimer = setTimeout(() => {
+      if (isDemoPayload(data)) return;
       pushToCloud(data, cfg).catch(() => {});
     }, 1100);
   }
@@ -438,6 +466,7 @@ window.CloudEngine = (function () {
 
   return {
     PRESET_GS_ENDPOINT,
+    isDemoPayload,
     subscribe,
     getStatus,
     loadConfig,
@@ -450,6 +479,7 @@ window.CloudEngine = (function () {
     pullFromCloud,
     saveIbkrConfigToServer,
     syncIbkrFlex,
+    cancelPendingAutoSync,
     scheduleAutoSync,
     fetchLiveFxRates,
     getLogs,

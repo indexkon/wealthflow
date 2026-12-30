@@ -171,6 +171,17 @@ function doPost(e) {
     }
 
     const data = body.data;
+    const isDemo = Boolean(
+      data && (
+        data.__isDemo ||
+        (data.fx && data.fx.source === "Demo FX") ||
+        (data.ibkrAccountTypeMap && (data.ibkrAccountTypeMap.U000DEMO1 || data.ibkrAccountTypeMap.U000DEMO2)) ||
+        (data.asset && Array.isArray(data.asset.inflows) && data.asset.inflows.some(function (x) { return x && String(x.id || "").indexOf("demo_inf_") === 0; }))
+      )
+    );
+    if (isDemo) {
+      return jsonOut_({ ok: false, error: "Rejected: Demo mode payload cannot overwrite cloud data" });
+    }
     const nowIso = data.updatedAt || new Date().toISOString();
     data.updatedAt = nowIso;
 

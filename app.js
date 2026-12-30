@@ -260,6 +260,7 @@
     ];
 
     return {
+      __isDemo: true,
       version: 2,
       updatedAt: new Date().toISOString(),
       fx,
@@ -353,10 +354,67 @@
   }
 
   let state = demoMode ? generateDemoState("HKD") : CloudEngine.loadLocalData();
+  let realStateSnapshot = (!demoMode && !CloudEngine.isDemoPayload(state)) ? structuredClone(state) : null;
+  let demoSessionToken = 0;
   let deferredPwaPrompt = null;
 
+  async function refreshRealDataFromCloud({ silent = true, allowSheetWriteBack = true } = {}) {
+    const myToken = demoSessionToken;
+    if (demoMode || CloudEngine.isDemoPayload(state)) return;
+
+    let cfg = CloudEngine.loadConfig();
+    if (cfg.provider === "google_sheets" && cfg.gsEndpoint && cfg.gsToken && cfg.ibkrToken && cfg.ibkrQueryIds && !cfg.ibkrServerManaged) {
+      try {
+        await CloudEngine.saveIbkrConfigToServer(cfg);
+        if (demoMode || myToken !== demoSessionToken) return;
+        cfg = CloudEngine.loadConfig();
+      } catch {}
+    }
+
+    let cloudBlockedByDemo = false;
+    let cloudPulledReal = false;
+    if (cfg.enabled && CloudEngine.isConfigured(cfg)) {
+      try {
+        const remote = await CloudEngine.pullFromCloud(cfg, "smart");
+        if (demoMode || myToken !== demoSessionToken) return;
+        if (remote && CloudEngine.isDemoPayload(remote)) {
+          cloudBlockedByDemo = true;
+          showToast("检测到云端含旧版演示残留数据，请先在 Google Sheet 还原历史版本（12/30 10:34）后再拉取", "error");
+        } else if (remote && remote.updatedAt && (!state.updatedAt || remote.updatedAt > state.updatedAt || (!state.bonds.length && remote.bonds && remote.bonds.length))) {
+          const applied = applyRemoteStatePreservingIbkr(remote);
+          if (applied) {
+            cloudPulledReal = true;
+            showToast("已从云端自动同步真实财务数据", "success");
+          }
+        }
+      } catch {
+        // Reflected in cloud status pill
+      }
+    }
+
+    if (demoMode || myToken !== demoSessionToken || CloudEngine.isDemoPayload(state)) return;
+
+    // Never auto-write blank baseline back over cloud if cloud has unrecovered demo payload
+    const isBlankBaseline = state.updatedAt === "2026-01-01T00:00:00.000Z" && (!state.bonds || state.bonds.length === 0);
+    const shouldWriteBack = Boolean(allowSheetWriteBack && !cloudBlockedByDemo && (!isBlankBaseline || cloudPulledReal));
+
+    if (isIbkrConfigured() && !cloudBlockedByDemo) {
+      await syncIbkrLive({ silent, writeBackToSheet: shouldWriteBack });
+    }
+  }
+
   function setDemoMode(enabled, { regenerate = false } = {}) {
+    const wasDemo = demoMode;
     const keepCurr = (state && state.settings && state.settings.displayCurrency) || "HKD";
+    demoSessionToken += 1;
+    CloudEngine.cancelPendingAutoSync();
+
+    // Snapshot & persist real state BEFORE switching into Demo Mode
+    if (enabled && !wasDemo && state && !CloudEngine.isDemoPayload(state)) {
+      realStateSnapshot = structuredClone(state);
+      CloudEngine.saveLocalData(realStateSnapshot);
+    }
+
     demoMode = Boolean(enabled);
     try {
       if (demoMode) localStorage.setItem(DEMO_MODE_KEY, "1");
@@ -371,11 +429,18 @@
       renderAll();
       showToast(regenerate ? "已换一组随机演示数据" : "已开启演示 Demo 模式（真实数据已安全隔离）", "success");
     } else {
-      state = CloudEngine.loadLocalData();
+      const localReal = CloudEngine.loadLocalData();
+      if (realStateSnapshot && !CloudEngine.isDemoPayload(realStateSnapshot)) {
+        state = structuredClone(realStateSnapshot);
+      } else {
+        state = localReal;
+      }
       clampFlowMonthIdx();
       ui.assetInflowYearFilter = "ALL";
       renderAll();
       showToast("已关闭演示模式，恢复真实个人数据", "success");
+      // Also pull latest real data from cloud in case the page booted in Demo Mode or updated elsewhere
+      refreshRealDataFromCloud({ silent: true, allowSheetWriteBack: false });
     }
   }
 
@@ -1115,7 +1180,8 @@
     syncFlowDerivedAssetHoldings();
     if (state.asset && Array.isArray(state.asset.inflows)) sortInflowsDesc(state.asset.inflows);
     // In Demo Mode: NEVER write to real localStorage or push to cloud!
-    if (!demoMode) {
+    if (!demoMode && !CloudEngine.isDemoPayload(state)) {
+      realStateSnapshot = structuredClone(state);
       CloudEngine.saveLocalData(state);
       CloudEngine.scheduleAutoSync(state);
     }
@@ -1135,7 +1201,12 @@
    * so Bond & IBKR data come directly from IBKR API instead of Google Sheet.
    */
   function applyRemoteStatePreservingIbkr(remote) {
-    if (!remote || !remote.flow || !remote.asset || !remote.bonds) return;
+    if (demoMode || CloudEngine.isDemoPayload(state)) return false;
+    if (!remote || !remote.flow || !remote.asset || !remote.bonds) return false;
+    if (CloudEngine.isDemoPayload(remote)) {
+      showToast("云端当前数据含旧版演示残留，请先在 Google Sheet 还原历史版本（12/30 10:34）后再拉取", "error");
+      return false;
+    }
     const keepIbkr = isIbkrConfigured() && Boolean(state.ibkrLastReport);
     const prevIbkrBonds = (keepIbkr && Array.isArray(state.bonds) && state.bonds.some((b) => b.ibkrAsOf))
       ? structuredClone(state.bonds)
@@ -1184,8 +1255,11 @@
 
     if (state.asset && Array.isArray(state.asset.inflows)) sortInflowsDesc(state.asset.inflows);
     syncFlowDerivedAssetHoldings();
+    realStateSnapshot = structuredClone(state);
     CloudEngine.saveLocalData(state);
+    clampFlowMonthIdx();
     renderAll();
+    return true;
   }
 
   let ibkrSyncInFlight = false;
@@ -1196,6 +1270,7 @@
    * updates Flow IBKR Total NAV directly from IBKR, and writes fresh snapshot to cloud.
    */
   async function syncIbkrLive({ silent = false, writeBackToSheet = true, targetYear = null, targetMonthIdx = null } = {}) {
+    const runToken = demoSessionToken;
     // In Demo Mode: simulate live IBKR refresh safely in memory (zero network or real-data writes)
     if (demoMode) {
       if (targetYear != null && targetMonthIdx != null) {
@@ -1208,45 +1283,50 @@
       if (ibkrSyncInFlight) return null;
       ibkrSyncInFlight = true;
       renderAll();
-      await new Promise((r) => setTimeout(r, 420));
-      const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
-      state.bonds.forEach((b) => {
-        const drift = 1 + (Math.random() - 0.48) * 0.004;
-        b.markPrice = round2((Number(b.markPrice) || 100) * drift);
-        b.marketValue = round2(b.unitsK * b.markPrice * 10);
-        b.ibkrPnlUsd = round2(b.marketValue - bondCostUsd(b));
-        (b.lots || []).forEach((lot) => {
-          lot.markPrice = b.markPrice;
-          lot.marketValueUsd = round2(lot.unitsK * b.markPrice * 10);
-          lot.unrealizedPnlUsd = round2(lot.marketValueUsd - lot.costBasisMoneyUsd);
+      try {
+        await new Promise((r) => setTimeout(r, 420));
+        if (!demoMode || runToken !== demoSessionToken) return null;
+        const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+        state.bonds.forEach((b) => {
+          const drift = 1 + (Math.random() - 0.48) * 0.004;
+          b.markPrice = round2((Number(b.markPrice) || 100) * drift);
+          b.marketValue = round2(b.unitsK * b.markPrice * 10);
+          b.ibkrPnlUsd = round2(b.marketValue - bondCostUsd(b));
+          (b.lots || []).forEach((lot) => {
+            lot.markPrice = b.markPrice;
+            lot.marketValueUsd = round2(lot.unitsK * b.markPrice * 10);
+            lot.unrealizedPnlUsd = round2(lot.marketValueUsd - lot.costBasisMoneyUsd);
+          });
         });
-      });
-      if (state.ibkrLastReport && Array.isArray(state.ibkrLastReport.accountNavs)) {
-        state.ibkrLastReport.accountNavs.forEach((a) => {
-          a.bondUsd = round2(state.bonds.filter((b) => b.accountId === a.accountId).reduce((s, b) => s + b.marketValue, 0));
-          a.navUsd = round2(a.bondUsd + a.cashUsd + a.interestAccrualsUsd);
-          a.origNav = a.navUsd;
-          a.totalLongUsd = a.navUsd;
-        });
-        state.ibkrLastReport.totalBondUsd = round2(state.bonds.reduce((s, b) => s + b.marketValue, 0));
-        state.ibkrLastReport.totalBondPnlUsd = round2(state.bonds.reduce((s, b) => s + b.ibkrPnlUsd, 0));
-        state.ibkrLastReport.totalNavUsd = round2(state.ibkrLastReport.accountNavs.reduce((s, a) => s + a.navUsd, 0));
-        state.ibkrLastReport.syncedAt = new Date().toLocaleTimeString("zh-CN", { hour12: false });
-        const navUsd = state.ibkrLastReport.totalNavUsd;
-        const tY = targetYear != null ? String(targetYear) : state.flow.yearsOrder[0];
-        const yObj = state.flow.years[tY];
-        const tIdx = targetMonthIdx != null ? Number(targetMonthIdx) : (yObj ? yObj.months.length - 1 : -1);
-        if (yObj && tIdx >= 0 && yObj.balances && yObj.balances.ibkr && !isPastFlowMonth(tY, yObj, tIdx)) {
-          yObj.balances.ibkr[tIdx] = round2(navUsd * getFx().USDHKD);
-          yObj.balanceFormulas[`ibkr:${tIdx}`] = `${navUsd}*USDHKD`;
+        if (state.ibkrLastReport && Array.isArray(state.ibkrLastReport.accountNavs)) {
+          state.ibkrLastReport.accountNavs.forEach((a) => {
+            a.bondUsd = round2(state.bonds.filter((b) => b.accountId === a.accountId).reduce((s, b) => s + b.marketValue, 0));
+            a.navUsd = round2(a.bondUsd + a.cashUsd + a.interestAccrualsUsd);
+            a.origNav = a.navUsd;
+            a.totalLongUsd = a.navUsd;
+          });
+          state.ibkrLastReport.totalBondUsd = round2(state.bonds.reduce((s, b) => s + b.marketValue, 0));
+          state.ibkrLastReport.totalBondPnlUsd = round2(state.bonds.reduce((s, b) => s + b.ibkrPnlUsd, 0));
+          state.ibkrLastReport.totalNavUsd = round2(state.ibkrLastReport.accountNavs.reduce((s, a) => s + a.navUsd, 0));
+          state.ibkrLastReport.syncedAt = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+          const navUsd = state.ibkrLastReport.totalNavUsd;
+          const tY = targetYear != null ? String(targetYear) : state.flow.yearsOrder[0];
+          const yObj = state.flow.years[tY];
+          const tIdx = targetMonthIdx != null ? Number(targetMonthIdx) : (yObj ? yObj.months.length - 1 : -1);
+          if (yObj && tIdx >= 0 && yObj.balances && yObj.balances.ibkr && !isPastFlowMonth(tY, yObj, tIdx)) {
+            yObj.balances.ibkr[tIdx] = round2(navUsd * getFx().USDHKD);
+            yObj.balanceFormulas[`ibkr:${tIdx}`] = `${navUsd}*USDHKD`;
+          }
         }
+        if (!silent) showToast(`[演示] 已模拟刷新 IBKR 总净值 $${fmtPlain(state.ibkrLastReport.totalNavUsd, 0)}`, "success");
+        return { ok: true, totalNavUsd: state.ibkrLastReport ? state.ibkrLastReport.totalNavUsd : 0 };
+      } finally {
+        ibkrSyncInFlight = false;
+        renderAll();
       }
-      ibkrSyncInFlight = false;
-      renderAll();
-      if (!silent) showToast(`[演示] 已模拟刷新 IBKR 总净值 $${fmtPlain(state.ibkrLastReport.totalNavUsd, 0)}`, "success");
-      return { ok: true, totalNavUsd: state.ibkrLastReport ? state.ibkrLastReport.totalNavUsd : 0 };
     }
 
+    if (CloudEngine.isDemoPayload(state)) return null;
     const cfg = CloudEngine.loadConfig();
     if (!isIbkrConfigured()) {
       if (!silent) {
@@ -1268,6 +1348,10 @@
 
     try {
       const res = await CloudEngine.syncIbkrFlex(cfg);
+      // Critical async race-condition guard: if user entered Demo Mode while Flex API was in-flight, ABORT cleanly!
+      if (demoMode || runToken !== demoSessionToken || CloudEngine.isDemoPayload(state)) {
+        return null;
+      }
       const ibkrBondPositions = (res.positions || []).filter((p) => p.assetCategory === "BOND" && (Number(p.marketValueUsd) > 0 || Math.abs(Number(p.quantity) || 0) > 0));
 
       // Infer & persist IBKR accountId -> individual/joint mapping automatically (zero hardcoded account IDs)
@@ -1408,6 +1492,11 @@
         unmatched
       };
 
+      if (demoMode || runToken !== demoSessionToken || CloudEngine.isDemoPayload(state)) {
+        return null;
+      }
+
+      realStateSnapshot = structuredClone(state);
       CloudEngine.saveLocalData(state);
       renderAll();
 
@@ -1417,7 +1506,7 @@
       const navSummary = `总净值 $${fmtPlain(effectiveNavUsd, 0)} (≈ HK$${fmtPlain(toHkd(effectiveNavUsd, "USD"), 0)})`;
 
       // Bidirectionally write fresh IBKR data back to Google Sheet
-      if (writeBackToSheet && cfg.enabled && CloudEngine.isConfigured(cfg)) {
+      if (writeBackToSheet && cfg.enabled && CloudEngine.isConfigured(cfg) && !demoMode && runToken === demoSessionToken && !CloudEngine.isDemoPayload(state)) {
         try {
           await CloudEngine.pushToCloud(state, cfg);
           if (!silent) showToast(`IBKR 实时同步完成 · ${navSummary}${targetLabel ? ` → ${targetLabel}` : ""}`, "success");
@@ -4493,8 +4582,8 @@
             try {
               const remote = await CloudEngine.pullFromCloud(saved, "smart");
               if (remote && remote.flow && remote.asset && remote.bonds) {
-                applyRemoteStatePreservingIbkr(remote);
-                showToast("已拉取云端数据（IBKR 实时项保持接口直连）", "success");
+                const applied = applyRemoteStatePreservingIbkr(remote);
+                if (applied) showToast("已拉取云端数据（IBKR 实时项保持接口直连）", "success");
               } else {
                 showToast("云端尚无数据，可先点击上传初始化", "");
               }
@@ -4512,10 +4601,12 @@
               try {
                 const remote = await CloudEngine.pullFromCloud(saved, "from_sheet");
                 if (remote && remote.flow && remote.asset && remote.bonds) {
-                  applyRemoteStatePreservingIbkr(remote);
-                  showToast("已从 Google Sheet 合并非 IBKR 账目，IBKR 将直连接口刷新", "success");
-                  if (isIbkrConfigured()) {
-                    await syncIbkrLive({ silent: true, writeBackToSheet: false });
+                  const applied = applyRemoteStatePreservingIbkr(remote);
+                  if (applied) {
+                    showToast("已从 Google Sheet 合并非 IBKR 账目，IBKR 将直连接口刷新", "success");
+                    if (isIbkrConfigured()) {
+                      await syncIbkrLive({ silent: true, writeBackToSheet: false });
+                    }
                   }
                 }
                 renderCloudModalContent();
@@ -4776,31 +4867,11 @@
 
     // Startup sync: 0) online SYNC_TOKEN revocation & IBKR托管 check, 1) auto-upload local IBKR creds to Apps Script, 2) pull cloud state, 3) auto-refresh IBKR
     (async function initCloudAndIbkrOnBoot() {
+      const bootToken = demoSessionToken;
       const authCheck = await WealthAuth.revalidateTokenOnline();
       if (authCheck && authCheck.revoked) return;
-      if (demoMode) return; // Never overwrite Demo view or touch cloud while Demo Mode is active
-      let cfg = CloudEngine.loadConfig();
-      if (cfg.provider === "google_sheets" && cfg.gsEndpoint && cfg.gsToken && cfg.ibkrToken && cfg.ibkrQueryIds && !cfg.ibkrServerManaged) {
-        try {
-          await CloudEngine.saveIbkrConfigToServer(cfg);
-          cfg = CloudEngine.loadConfig();
-        } catch {}
-      }
-      if (cfg.enabled && CloudEngine.isConfigured(cfg)) {
-        try {
-          const remote = await CloudEngine.pullFromCloud(cfg, "smart");
-          if (remote && remote.updatedAt && (!state.updatedAt || remote.updatedAt > state.updatedAt || (!state.bonds.length && remote.bonds && remote.bonds.length))) {
-            applyRemoteStatePreservingIbkr(remote);
-            showToast("已从云端自动同步财务数据", "success");
-          }
-        } catch {
-          // Reflected in cloud status pill
-        }
-      }
-      // Always refresh Flow IBKR & Bond Portfolio MV directly from IBKR API on launch (do NOT rely on Google Sheet)
-      if (isIbkrConfigured()) {
-        await syncIbkrLive({ silent: true, writeBackToSheet: true });
-      }
+      if (demoMode || bootToken !== demoSessionToken) return; // Never overwrite Demo view or touch cloud while Demo Mode is active
+      await refreshRealDataFromCloud({ silent: true, allowSheetWriteBack: true });
     })();
   }
 
