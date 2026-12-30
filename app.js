@@ -23,11 +23,361 @@
   }, { passive: false });
 
   // =========================================================================
-  // Application State, View-Position Persistence & PWA Install Prompt
+  // Application State, Demo Mode, View-Position Persistence & PWA Install
   // =========================================================================
   const VIEW_STATE_KEY = "wealthflow_last_view_v1";
-  let state = CloudEngine.loadLocalData();
+  const DEMO_MODE_KEY = "wealthflow_demo_mode_v1";
+  let demoMode = (() => {
+    try { return localStorage.getItem(DEMO_MODE_KEY) === "1"; } catch { return false; }
+  })();
+
+  function generateDemoState(preferredCurrency = "HKD") {
+    const rand = (min, max) => min + Math.random() * (max - min);
+    const randRound = (min, max, step = 100) => Math.round(rand(min, max) / step) * step;
+    const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+
+    const now = new Date();
+    const curYear = now.getFullYear();
+    const prevYear = curYear - 1;
+    const curYearStr = String(curYear);
+    const prevYearStr = String(prevYear);
+    const allMonths = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const curMonthCount = Math.max(1, Math.min(12, now.getMonth() + 1));
+    const curYearMonths = allMonths.slice(0, curMonthCount);
+    const lastIdx = curYearMonths.length - 1;
+    const asOfDate = `${curYear}${String(now.getMonth() + 1).padStart(2, "0")}${String(Math.max(1, now.getDate() - 1)).padStart(2, "0")}`;
+
+    const fx = {
+      USDHKD: round2(7.78 + Math.random() * 0.06),
+      USDEUR: round2(0.91 + Math.random() * 0.04),
+      CNHHKD: round2(1.07 + Math.random() * 0.04),
+      updatedAt: new Date().toLocaleString("zh-CN", { hour12: false }),
+      source: "Demo FX"
+    };
+
+    // Synthetic IBKR Bonds across two demo accounts (U000DEMO1 Individual / U000DEMO2 Joint)
+    const bondSpecs = [
+      { account: "individual", accountId: "U000DEMO1", name: "AAPL Corp 4.65 Feb23'46", issuer: "苹果", country: "美国", sector: "科技", rating: "AAA", couponRate: 4.65, maturity: "2046-02-23", payMonths: [2, 8], payDay: 23, baseK: 60 },
+      { account: "individual", accountId: "U000DEMO1", name: "MSFT Corp 4.25 Feb06'47", issuer: "微软", country: "美国", sector: "科技", rating: "AAA", couponRate: 4.25, maturity: "2047-02-06", payMonths: [2, 8], payDay: 6, baseK: 50 },
+      { account: "individual", accountId: "U000DEMO1", name: "JPM Corp 5.299 Jul24'29", issuer: "摩根大通", country: "美国", sector: "银行", rating: "A1", couponRate: 5.299, maturity: "2029-07-24", payMonths: [1, 7], payDay: 24, baseK: 70 },
+      { account: "individual", accountId: "U000DEMO1", name: "BAC Corp 5.518 Oct25'35", issuer: "美国银行", country: "美国", sector: "银行", rating: "A1", couponRate: 5.518, maturity: "2035-10-25", payMonths: [4, 10], payDay: 25, baseK: 60 },
+      { account: "joint", accountId: "U000DEMO2", name: "GS Corp 5.561 Nov19'45", issuer: "高盛", country: "美国", sector: "投行", rating: "A2", couponRate: 5.561, maturity: "2045-11-19", payMonths: [5, 11], payDay: 19, baseK: 60 },
+      { account: "joint", accountId: "U000DEMO2", name: "MS Corp 5.597 Mar24'51", issuer: "摩根士丹利", country: "美国", sector: "投行", rating: "A1", couponRate: 5.597, maturity: "2051-03-24", payMonths: [3, 9], payDay: 24, baseK: 70 },
+      { account: "joint", accountId: "U000DEMO2", name: "C Corp 6.125 Mar05'38", issuer: "花旗", country: "美国", sector: "银行", rating: "A3", couponRate: 6.125, maturity: "2038-03-05", payMonths: [3, 9], payDay: 5, baseK: 50 },
+      { account: "joint", accountId: "U000DEMO2", name: "HSBC Corp 6.00 Jan14'42", issuer: "汇丰", country: "英国", sector: "银行", rating: "A3", couponRate: 6.0, maturity: "2042-01-14", payMonths: [1, 7], payDay: 14, baseK: 50 }
+    ];
+
+    const demoBonds = bondSpecs.map((sp, i) => {
+      const lot1K = randRound(sp.baseK - 15, sp.baseK + 10, 10);
+      const lot2K = randRound(10, 30, 10);
+      const unitsK = lot1K + lot2K;
+      const p1 = round2(rand(95.5, 103.5));
+      const p2 = round2(rand(93.0, 101.5));
+      const markPrice = round2(rand(94.0, 104.0));
+      const c1 = round2(lot1K * p1 * 10);
+      const c2 = round2(lot2K * p2 * 10);
+      const mv1 = round2(lot1K * markPrice * 10);
+      const mv2 = round2(lot2K * markPrice * 10);
+      const costUsd = round2(c1 + c2);
+      const mvUsd = round2(mv1 + mv2);
+      const pnlUsd = round2(mvUsd - costUsd);
+      const buyPrice = round2(costUsd / (unitsK * 10));
+      const accrued = round2(unitsK * 1000 * (sp.couponRate / 100) * rand(0.08, 0.42));
+      return {
+        id: `demo_b_${i + 1}`,
+        account: sp.account,
+        accountId: sp.accountId,
+        name: sp.name,
+        issuer: sp.issuer,
+        country: sp.country,
+        sector: sp.sector,
+        rating: sp.rating,
+        couponRate: sp.couponRate,
+        maturity: sp.maturity,
+        unitsK,
+        buyPrice,
+        markPrice,
+        marketValue: mvUsd,
+        ibkrCostBasisUsd: costUsd,
+        ibkrPnlUsd: pnlUsd,
+        accruedInterestUsd: accrued,
+        isin: `US000DEMO00${i + 1}`,
+        ibkrAsOf: asOfDate,
+        payMonths: sp.payMonths,
+        payDay: sp.payDay,
+        lots: [
+          {
+            openDateTime: `${curYear}-0${Math.min(9, (i % 6) + 2)}-14;10:25:00`,
+            unitsK: lot2K,
+            costBasisPrice: p2,
+            costBasisMoneyUsd: c2,
+            markPrice,
+            marketValueUsd: mv2,
+            unrealizedPnlUsd: round2(mv2 - c2),
+            accruedInterestUsd: round2(accrued * (lot2K / unitsK))
+          },
+          {
+            openDateTime: `${prevYear}-0${Math.min(9, (i % 7) + 2)}-08;14:10:00`,
+            unitsK: lot1K,
+            costBasisPrice: p1,
+            costBasisMoneyUsd: c1,
+            markPrice,
+            marketValueUsd: mv1,
+            unrealizedPnlUsd: round2(mv1 - c1),
+            accruedInterestUsd: round2(accrued * (lot1K / unitsK))
+          }
+        ]
+      };
+    });
+
+    const sumByAcct = (acctId, field) => round2(demoBonds.filter((b) => b.accountId === acctId).reduce((s, b) => s + (Number(b[field]) || 0), 0));
+    const cash1 = round2(rand(1200, 6500));
+    const cash2 = round2(rand(800, 4800));
+    const bond1 = sumByAcct("U000DEMO1", "marketValue");
+    const bond2 = sumByAcct("U000DEMO2", "marketValue");
+    const accr1 = sumByAcct("U000DEMO1", "accruedInterestUsd");
+    const accr2 = sumByAcct("U000DEMO2", "accruedInterestUsd");
+    const nav1 = round2(bond1 + accr1 + cash1);
+    const nav2 = round2(bond2 + accr2 + cash2);
+    const totalNavUsd = round2(nav1 + nav2);
+    const totalBondUsd = round2(bond1 + bond2);
+    const totalBondPnlUsd = round2(demoBonds.reduce((s, b) => s + b.ibkrPnlUsd, 0));
+
+    const bankAccounts = [
+      { id: "hsbc", name: "HSBC", category: "bank" },
+      { id: "mox", name: "MOX", category: "bank" },
+      { id: "sc", name: "渣打", category: "bank" },
+      { id: "hsb", name: "恒生", category: "bank" },
+      { id: "boc", name: "中银", category: "bank" },
+      { id: "ibkr", name: "IBKR", category: "broker" },
+      { id: "futu", name: "富途", category: "broker" },
+      { id: "webull", name: "微牛", category: "broker" }
+    ];
+    const creditCards = [
+      { id: "cc_hsbc", name: "匯豐" },
+      { id: "cc_sc", name: "渣打" },
+      { id: "cc_hsb", name: "恒生" },
+      { id: "cc_boc", name: "中銀" },
+      { id: "cc_mox", name: "MOX" },
+      { id: "cc_ae", name: "AE" }
+    ];
+
+    function buildYearData(monthsArr, baseScale, isCurrentYr) {
+      const balances = {};
+      const balanceFormulas = {};
+      const cardBills = {};
+      const cardFormulas = {};
+      const cardSubItems = {};
+      const comments = monthsArr.map(() => "");
+
+      let hsbcRun = randRound(140000 * baseScale, 240000 * baseScale, 1000);
+      let scRun = randRound(65000 * baseScale, 145000 * baseScale, 1000);
+      let hsbRun = randRound(28000 * baseScale, 68000 * baseScale, 500);
+      let bocRun = randRound(15000 * baseScale, 42000 * baseScale, 500);
+      let moxRun = randRound(8000 * baseScale, 24000 * baseScale, 200);
+      let futuRun = randRound(45000 * baseScale, 110000 * baseScale, 1000);
+      let webullRun = randRound(18000 * baseScale, 52000 * baseScale, 500);
+      let ibkrUsdRun = round2(totalNavUsd * (isCurrentYr ? 0.84 : 0.65));
+
+      bankAccounts.forEach((a) => { balances[a.id] = []; });
+      creditCards.forEach((c) => { cardBills[c.id] = []; });
+
+      monthsArr.forEach((_, idx) => {
+        const isLastCur = isCurrentYr && idx === monthsArr.length - 1;
+        hsbcRun = Math.max(40000, hsbcRun + randRound(-22000, 34000, 500));
+        scRun = Math.max(15000, scRun + randRound(-15000, 22000, 500));
+        hsbRun = Math.max(5000, hsbRun + randRound(-8000, 11000, 200));
+        bocRun = Math.max(3000, bocRun + randRound(-5000, 8000, 200));
+        moxRun = Math.max(1500, moxRun + randRound(-4000, 6000, 100));
+        futuRun = Math.max(10000, futuRun + randRound(-12000, 18000, 500));
+        webullRun = Math.max(5000, webullRun + randRound(-6000, 9000, 200));
+        ibkrUsdRun = isLastCur ? totalNavUsd : round2(ibkrUsdRun * rand(0.99, 1.035));
+
+        balances.hsbc.push(hsbcRun);
+        balances.mox.push(moxRun);
+        balances.sc.push(scRun);
+        balances.hsb.push(hsbRun);
+        balances.boc.push(bocRun);
+        balances.ibkr.push(round2(ibkrUsdRun * fx.USDHKD));
+        balanceFormulas[`ibkr:${idx}`] = `${ibkrUsdRun}*USDHKD`;
+        balances.futu.push(futuRun);
+        balances.webull.push(webullRun);
+
+        // Credit Cards
+        const hsbcRed = randRound(3200, 9800, 50);
+        const hsbcVs = randRound(1800, 6400, 50);
+        cardBills.cc_hsbc.push(hsbcRed + hsbcVs);
+        cardFormulas[`cc_hsbc:${idx}`] = `${hsbcRed}+${hsbcVs}`;
+        if (isLastCur) {
+          cardSubItems[`cc_hsbc:${idx}`] = [
+            { name: "Red卡", amount: hsbcRed, origAmount: hsbcRed, currency: "HKD" },
+            { name: "Visa Signature", amount: hsbcVs, origAmount: hsbcVs, currency: "HKD" }
+          ];
+        }
+        const scA = randRound(2100, 7200, 50);
+        const scB = randRound(800, 3400, 50);
+        cardBills.cc_sc.push(scA + scB);
+        cardFormulas[`cc_sc:${idx}`] = `${scA}+${scB}`;
+        if (isLastCur) {
+          cardSubItems[`cc_sc:${idx}`] = [
+            { name: "Cathay", amount: scA, origAmount: scA, currency: "HKD" },
+            { name: "Simply Cash", amount: scB, origAmount: scB, currency: "HKD" }
+          ];
+        }
+        cardBills.cc_hsb.push(randRound(1200, 6800, 50));
+        cardBills.cc_boc.push(randRound(900, 4500, 50));
+        cardBills.cc_mox.push(randRound(0, 3600, 50));
+        cardBills.cc_ae.push(idx % 3 === 0 ? randRound(1500, 9500, 50) : 0);
+      });
+
+      if (monthsArr.length >= 2) comments[1] = "年终奖金入账 · 分批配置美债";
+      if (monthsArr.length >= 6) comments[5] = "年度保费缴费 · 暑期家庭旅行";
+      if (monthsArr.length >= 10) comments[9] = "季度债券派息再投资";
+      if (isCurrentYr) comments[monthsArr.length - 1] = "演示数据 · 各项金额均为随机生成";
+
+      return { months: monthsArr, bankAccounts, creditCards, balances, balanceFormulas, cardBills, cardFormulas, cardSubItems, comments };
+    }
+
+    const curYrObj = buildYearData(curYearMonths, 1.0, true);
+    const prevYrObj = buildYearData(allMonths, 0.85, false);
+    const demoBankSumHkd = curYrObj.bankAccounts.filter((a) => a.category === "bank").reduce((s, a) => s + (curYrObj.balances[a.id][lastIdx] || 0), 0);
+    const demoBrokerSumHkd = curYrObj.bankAccounts.filter((a) => a.category === "broker" && a.id !== "ibkr").reduce((s, a) => s + (curYrObj.balances[a.id][lastIdx] || 0), 0);
+
+    const demoYearlySummary = [
+      { year: String(curYear - 4), col1: randRound(120000, 260000, 10000), col2: randRound(80000, 180000, 10000), cash: randRound(60000, 150000, 10000) },
+      { year: String(curYear - 3), col1: randRound(160000, 320000, 10000), col2: randRound(150000, 300000, 10000), cash: randRound(90000, 220000, 10000) },
+      { year: String(curYear - 2), col1: randRound(100000, 250000, 10000), col2: randRound(280000, 480000, 10000), cash: randRound(120000, 280000, 10000) },
+      { year: String(curYear - 1), col1: randRound(180000, 360000, 10000), col2: randRound(350000, 620000, 10000), cash: randRound(150000, 320000, 10000) },
+      { year: curYearStr, col1: randRound(200000, 380000, 10000), col2: randRound(420000, 680000, 10000), cash: randRound(180000, 350000, 10000) }
+    ];
+
+    const demoInflows = [
+      { id: "demo_inf_1", date: `${curYearStr}.${String(curMonthCount).padStart(2, "0")}`, source: "成员 B", group: "col2", amountHkd: randRound(180000, 320000, 5000), note: "演示示例 · 家庭资金划转" },
+      { id: "demo_inf_2", date: `${curYearStr}.${String(Math.max(1, curMonthCount - 2)).padStart(2, "0")}`, source: "成员 A", group: "col1", amountHkd: randRound(150000, 280000, 5000), note: "演示示例 · 年度配置" },
+      { id: "demo_inf_3", date: `${curYearStr}.${String(Math.max(1, curMonthCount - 5)).padStart(2, "0")}`, source: "CASH", group: "cash", amountHkd: randRound(80000, 160000, 5000), note: "现金结余转入" },
+      { id: "demo_inf_4", date: `${prevYearStr}.11`, source: "成员 B", group: "col2", amountHkd: randRound(220000, 380000, 5000), note: "演示示例" },
+      { id: "demo_inf_5", date: `${prevYearStr}.06`, source: "成员 A", group: "col1", amountHkd: randRound(140000, 260000, 5000), note: "演示示例" }
+    ];
+
+    return {
+      version: 2,
+      updatedAt: new Date().toISOString(),
+      fx,
+      settings: {
+        displayCurrency: preferredCurrency || "HKD",
+        includeBabyAssets: false,
+        hideZeroFlowAccounts: false
+      },
+      flow: {
+        yearsOrder: [curYearStr, prevYearStr],
+        years: { [curYearStr]: curYrObj, [prevYearStr]: prevYrObj },
+        cardTemplates: {}
+      },
+      asset: {
+        inflowLabels: { col1: "成员 A", col2: "成员 B", cash: "现金" },
+        holdings: [
+          { id: "stock_usd", name: "股票组合", group: "core", currency: "USD", amount: round2(demoBrokerSumHkd / fx.USDHKD), note: "演示联动 Flow 券商" },
+          { id: "liquid_hkd", name: "流动资金", group: "core", currency: "HKD", amount: round2(demoBankSumHkd), note: "演示联动 Flow 银行" },
+          { id: "sunlife", name: "Sunlife 永明保险", group: "insurance", currency: "USD", amount: randRound(18000, 32000, 500), note: "已缴保单现金价值" },
+          { id: "aia_life", name: "AIA 储蓄保单", group: "insurance", currency: "USD", amount: randRound(12000, 26000, 500), note: "已缴保单现金价值" },
+          { id: "mpf", name: "MPF 强积金", group: "insurance", currency: "HKD", amount: randRound(65000, 140000, 1000), note: "强积金结余" },
+          { id: "baby_hkd", name: "宝宝教育金 HKD", group: "baby", currency: "HKD", amount: randRound(80000, 180000, 5000), note: "演示账户" },
+          { id: "baby_usd", name: "宝宝教育金 USD", group: "baby", currency: "USD", amount: randRound(35000, 75000, 1000), note: "演示账户" }
+        ],
+        yearlyInflowSummary: demoYearlySummary,
+        inflows: demoInflows
+      },
+      bonds: demoBonds,
+      ibkrAccountTypeMap: { U000DEMO1: "individual", U000DEMO2: "joint" },
+      ibkrLastReport: {
+        asOfDate,
+        syncedAt: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+        accounts: ["U000DEMO1", "U000DEMO2"],
+        accountNavs: [
+          {
+            accountId: "U000DEMO1",
+            accountTypeHint: "individual",
+            reportDate: asOfDate,
+            currency: "USD",
+            navSource: "NAV in Base",
+            origNav: nav1,
+            navUsd: nav1,
+            cashUsd: cash1,
+            bondUsd: bond1,
+            stockUsd: 0,
+            interestAccrualsUsd: accr1,
+            dividendAccrualsUsd: 0,
+            otherUsd: 0,
+            totalLongUsd: nav1,
+            totalShortUsd: 0,
+            unexplainedDiffUsd: 0,
+            positionsCount: 4,
+            xmlSections: ["EquitySummaryInBase", "OpenPositions"],
+            missingTotalAttr: false
+          },
+          {
+            accountId: "U000DEMO2",
+            accountTypeHint: "joint",
+            reportDate: asOfDate,
+            currency: "USD",
+            navSource: "NAV in Base",
+            origNav: nav2,
+            navUsd: nav2,
+            cashUsd: cash2,
+            bondUsd: bond2,
+            stockUsd: 0,
+            interestAccrualsUsd: accr2,
+            dividendAccrualsUsd: 0,
+            otherUsd: 0,
+            totalLongUsd: nav2,
+            totalShortUsd: 0,
+            unexplainedDiffUsd: 0,
+            positionsCount: 4,
+            xmlSections: ["EquitySummaryInBase", "OpenPositions"],
+            missingTotalAttr: false
+          }
+        ],
+        matchedCount: demoBonds.length,
+        totalBondUsd,
+        totalStockUsd: 0,
+        totalCashUsd: round2(cash1 + cash2),
+        totalInterestAccrualsUsd: round2(accr1 + accr2),
+        totalDividendAccrualsUsd: 0,
+        totalOtherUsd: 0,
+        totalBondPnlUsd,
+        totalNavUsd,
+        flowTargets: [{ year: curYearStr, monthIdx: lastIdx }],
+        unmatched: []
+      }
+    };
+  }
+
+  let state = demoMode ? generateDemoState("HKD") : CloudEngine.loadLocalData();
   let deferredPwaPrompt = null;
+
+  function setDemoMode(enabled, { regenerate = false } = {}) {
+    const keepCurr = (state && state.settings && state.settings.displayCurrency) || "HKD";
+    demoMode = Boolean(enabled);
+    try {
+      if (demoMode) localStorage.setItem(DEMO_MODE_KEY, "1");
+      else localStorage.removeItem(DEMO_MODE_KEY);
+    } catch {}
+
+    if (demoMode) {
+      state = generateDemoState(keepCurr);
+      ui.flowYear = state.flow.yearsOrder[0];
+      ui.flowMonthIdx = Math.max(0, state.flow.years[ui.flowYear].months.length - 1);
+      ui.assetInflowYearFilter = "ALL";
+      renderAll();
+      showToast(regenerate ? "已换一组随机演示数据" : "已开启演示 Demo 模式（真实数据已安全隔离）", "success");
+    } else {
+      state = CloudEngine.loadLocalData();
+      clampFlowMonthIdx();
+      ui.assetInflowYearFilter = "ALL";
+      renderAll();
+      showToast("已关闭演示模式，恢复真实个人数据", "success");
+    }
+  }
 
   window.addEventListener("beforeinstallprompt", (e) => {
     e.preventDefault();
@@ -764,13 +1114,17 @@
   function commitState(toastMsg) {
     syncFlowDerivedAssetHoldings();
     if (state.asset && Array.isArray(state.asset.inflows)) sortInflowsDesc(state.asset.inflows);
-    CloudEngine.saveLocalData(state);
-    CloudEngine.scheduleAutoSync(state);
+    // In Demo Mode: NEVER write to real localStorage or push to cloud!
+    if (!demoMode) {
+      CloudEngine.saveLocalData(state);
+      CloudEngine.scheduleAutoSync(state);
+    }
     renderAll();
-    if (toastMsg) showToast(toastMsg, "success");
+    if (toastMsg) showToast(demoMode ? `[演示] ${toastMsg}` : toastMsg, "success");
   }
 
   function isIbkrConfigured() {
+    if (demoMode) return true;
     const cfg = CloudEngine.loadConfig();
     return Boolean(cfg.gsEndpoint && (cfg.ibkrServerManaged || (cfg.ibkrToken && cfg.ibkrQueryIds)));
   }
@@ -842,6 +1196,57 @@
    * updates Flow IBKR Total NAV directly from IBKR, and writes fresh snapshot to cloud.
    */
   async function syncIbkrLive({ silent = false, writeBackToSheet = true, targetYear = null, targetMonthIdx = null } = {}) {
+    // In Demo Mode: simulate live IBKR refresh safely in memory (zero network or real-data writes)
+    if (demoMode) {
+      if (targetYear != null && targetMonthIdx != null) {
+        const tYrObj = state.flow && state.flow.years && state.flow.years[String(targetYear)];
+        if (isPastFlowMonth(targetYear, tYrObj, Number(targetMonthIdx))) {
+          if (!silent) showToast("历史月份不支持实时拉取 IBKR 净值，请前往 Google Sheet 修改", "");
+          return null;
+        }
+      }
+      if (ibkrSyncInFlight) return null;
+      ibkrSyncInFlight = true;
+      renderAll();
+      await new Promise((r) => setTimeout(r, 420));
+      const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+      state.bonds.forEach((b) => {
+        const drift = 1 + (Math.random() - 0.48) * 0.004;
+        b.markPrice = round2((Number(b.markPrice) || 100) * drift);
+        b.marketValue = round2(b.unitsK * b.markPrice * 10);
+        b.ibkrPnlUsd = round2(b.marketValue - bondCostUsd(b));
+        (b.lots || []).forEach((lot) => {
+          lot.markPrice = b.markPrice;
+          lot.marketValueUsd = round2(lot.unitsK * b.markPrice * 10);
+          lot.unrealizedPnlUsd = round2(lot.marketValueUsd - lot.costBasisMoneyUsd);
+        });
+      });
+      if (state.ibkrLastReport && Array.isArray(state.ibkrLastReport.accountNavs)) {
+        state.ibkrLastReport.accountNavs.forEach((a) => {
+          a.bondUsd = round2(state.bonds.filter((b) => b.accountId === a.accountId).reduce((s, b) => s + b.marketValue, 0));
+          a.navUsd = round2(a.bondUsd + a.cashUsd + a.interestAccrualsUsd);
+          a.origNav = a.navUsd;
+          a.totalLongUsd = a.navUsd;
+        });
+        state.ibkrLastReport.totalBondUsd = round2(state.bonds.reduce((s, b) => s + b.marketValue, 0));
+        state.ibkrLastReport.totalBondPnlUsd = round2(state.bonds.reduce((s, b) => s + b.ibkrPnlUsd, 0));
+        state.ibkrLastReport.totalNavUsd = round2(state.ibkrLastReport.accountNavs.reduce((s, a) => s + a.navUsd, 0));
+        state.ibkrLastReport.syncedAt = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+        const navUsd = state.ibkrLastReport.totalNavUsd;
+        const tY = targetYear != null ? String(targetYear) : state.flow.yearsOrder[0];
+        const yObj = state.flow.years[tY];
+        const tIdx = targetMonthIdx != null ? Number(targetMonthIdx) : (yObj ? yObj.months.length - 1 : -1);
+        if (yObj && tIdx >= 0 && yObj.balances && yObj.balances.ibkr && !isPastFlowMonth(tY, yObj, tIdx)) {
+          yObj.balances.ibkr[tIdx] = round2(navUsd * getFx().USDHKD);
+          yObj.balanceFormulas[`ibkr:${tIdx}`] = `${navUsd}*USDHKD`;
+        }
+      }
+      ibkrSyncInFlight = false;
+      renderAll();
+      if (!silent) showToast(`[演示] 已模拟刷新 IBKR 总净值 $${fmtPlain(state.ibkrLastReport.totalNavUsd, 0)}`, "success");
+      return { ok: true, totalNavUsd: state.ibkrLastReport ? state.ibkrLastReport.totalNavUsd : 0 };
+    }
+
     const cfg = CloudEngine.loadConfig();
     if (!isIbkrConfigured()) {
       if (!silent) {
@@ -2223,6 +2628,7 @@
   }
 
   function getInflowLabels() {
+    if (demoMode) return { col1: "成员 A", col2: "成员 B", cash: "现金" };
     const custom = state.asset && state.asset.inflowLabels;
     const raw1 = custom && custom.col1 ? String(custom.col1).trim() : "";
     const raw2 = custom && custom.col2 ? String(custom.col2).trim() : "";
@@ -3690,6 +4096,11 @@
     const pill = document.getElementById("cloudStatusBtn");
     const txt = document.getElementById("cloudStatusText");
     pill.className = "cloud-pill";
+    if (demoMode) {
+      pill.classList.add("demo");
+      txt.textContent = "演示 Demo";
+      return;
+    }
     if (info.status === "syncing") {
       pill.classList.add("syncing");
       txt.textContent = "同步中";
@@ -3794,9 +4205,39 @@
       };
 
       openModal({
-        title: "云端联网储存与实时同步",
+        title: demoMode ? "演示模式与同步控制" : "云端联网储存与实时同步",
         wide: true,
         bodyHtml: `
+          <!-- Demo Mode Privacy Switch -->
+          <div class="demo-modal-card">
+            <div style="min-width:0;flex:1;">
+              <div style="font-size:13px;font-weight:800;color:#4c1d95;">
+                演示 Demo 模式${demoMode ? " · 已开启" : ""}
+              </div>
+              <div style="font-size:11.5px;color:#5b21b6;margin-top:2px;">
+                ${demoMode
+                  ? "当前展示随机虚拟资产数据，真实账目、云端地址与密钥均已隐私隔离且不写入云端。"
+                  : "开启后写入静态随机数据，隐藏个人真实资产、姓名与账户号，方便向他人展示。"}
+              </div>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+              ${demoMode ? `<button class="btn btn-sm btn-ghost" id="regenDemoDataBtn" type="button">换一组数据</button>` : ""}
+              <label class="switch-label" style="color:#4c1d95;font-weight:700;">
+                <input type="checkbox" class="switch-input" id="demoModeToggle" ${demoMode ? "checked" : ""}/>
+                <span>${demoMode ? "已开启" : "关闭"}</span>
+              </label>
+            </div>
+          </div>
+
+          ${demoMode ? `
+            <div class="demo-privacy-shield">
+              <div style="font-weight:700;color:var(--ink);margin-bottom:4px;">隐私保护生效中</div>
+              <div>演示模式下已自动隐藏您的 Google Apps Script 地址、SYNC_TOKEN、IBKR 凭证、真实同步日志与云端读写操作，确保对外展示时不会泄露任何个人财务信息。</div>
+              <div style="margin-top:10px;">
+                <button class="btn btn-sm btn-primary" id="exitDemoFromModalBtn" type="button">关闭演示，恢复真实数据</button>
+              </div>
+            </div>
+          ` : `
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 14px;border-radius:12px;background:var(--surface-subtle);border:1px solid var(--border);margin-bottom:14px;flex-wrap:wrap;">
             <div>
               <div style="font-size:13px;font-weight:700;color:var(--ink);">
@@ -3933,12 +4374,41 @@
               </div>
             </div>
           ` : ""}
+          `}
         `,
-        footerHtml: `
+        footerHtml: demoMode ? `
+          <button class="btn btn-primary" id="cloudCloseBtn">完成</button>
+        ` : `
           <button class="btn btn-ghost" id="cloudCloseBtn">关闭</button>
           <button class="btn btn-primary" id="cloudSaveOnlyBtn">保存设置</button>
         `,
         onMount: () => {
+          const demoToggle = document.getElementById("demoModeToggle");
+          if (demoToggle) {
+            demoToggle.addEventListener("change", (e) => {
+              setDemoMode(e.target.checked);
+              renderCloudModalContent();
+            });
+          }
+          const regenBtn = document.getElementById("regenDemoDataBtn");
+          if (regenBtn) {
+            regenBtn.addEventListener("click", () => {
+              setDemoMode(true, { regenerate: true });
+              renderCloudModalContent();
+            });
+          }
+          const exitDemoBtn = document.getElementById("exitDemoFromModalBtn");
+          if (exitDemoBtn) {
+            exitDemoBtn.addEventListener("click", () => {
+              setDemoMode(false);
+              closeModal();
+            });
+          }
+          if (demoMode) {
+            document.getElementById("cloudCloseBtn").addEventListener("click", closeModal);
+            return;
+          }
+
           function readFormIntoCfg() {
             cfg.enabled = document.getElementById("cfgEnabled").checked;
             cfg.autoSync = document.getElementById("cfgAutoSync").checked;
@@ -4187,6 +4657,24 @@
   function renderNewDeviceBanner() {
     const el = document.getElementById("newDeviceBanner");
     if (!el) return;
+    if (demoMode) {
+      el.innerHTML = `
+        <div class="demo-top-banner">
+          <div style="font-size:12px;font-weight:700;color:#5b21b6;">
+            演示 Demo 模式 · 虚拟随机数据（不写入云端）
+          </div>
+          <div style="display:flex;gap:6px;flex-shrink:0;">
+            <button class="btn btn-sm btn-ghost" id="bannerRegenDemoBtn" type="button">随机换数</button>
+            <button class="btn btn-sm btn-primary" id="bannerExitDemoBtn" type="button">退出演示</button>
+          </div>
+        </div>
+      `;
+      const rg = document.getElementById("bannerRegenDemoBtn");
+      if (rg) rg.addEventListener("click", () => setDemoMode(true, { regenerate: true }));
+      const ex = document.getElementById("bannerExitDemoBtn");
+      if (ex) ex.addEventListener("click", () => setDemoMode(false));
+      return;
+    }
     const cfg = CloudEngine.loadConfig();
     const isEmptyPortfolio = (!state.bonds || state.bonds.length === 0) && !CloudEngine.isConfigured(cfg);
     if (!isEmptyPortfolio) {
@@ -4290,6 +4778,7 @@
     (async function initCloudAndIbkrOnBoot() {
       const authCheck = await WealthAuth.revalidateTokenOnline();
       if (authCheck && authCheck.revoked) return;
+      if (demoMode) return; // Never overwrite Demo view or touch cloud while Demo Mode is active
       let cfg = CloudEngine.loadConfig();
       if (cfg.provider === "google_sheets" && cfg.gsEndpoint && cfg.gsToken && cfg.ibkrToken && cfg.ibkrQueryIds && !cfg.ibkrServerManaged) {
         try {
